@@ -1,0 +1,72 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-alpha}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-alpha}
+      POSTGRES_DB: ${POSTGRES_DB:-alpha}
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-alpha} -d ${POSTGRES_DB:-alpha}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${ALPHA_NEO4J_PASSWORD:-alphapass}
+      NEO4J_PLUGINS: '["apoc"]'
+    ports: ["7474:7474", "7687:7687"]
+    volumes:
+      - neo4jdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports: ["${ALPHA_PORT:-8000}:8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    environment:
+      ALPHA_LLM_PROVIDER: ${ALPHA_LLM_PROVIDER:-echo}
+      ALPHA_LLM_MODEL: ${ALPHA_LLM_MODEL:-claude-sonnet-4-5}
+      ALPHA_ANTHROPIC_API_KEY: ${ALPHA_ANTHROPIC_API_KEY:-}
+      ALPHA_OPENAI_API_KEY: ${ALPHA_OPENAI_API_KEY:-}
+      ALPHA_EMBEDDING_PROVIDER: ${ALPHA_EMBEDDING_PROVIDER:-hashing}
+      ALPHA_EMBEDDING_MODEL: ${ALPHA_EMBEDDING_MODEL:-voyage-finance-2}
+      ALPHA_EMBEDDING_DIM: ${ALPHA_EMBEDDING_DIM:-1024}
+      ALPHA_VOYAGE_API_KEY: ${ALPHA_VOYAGE_API_KEY:-}
+      ALPHA_VECTOR_BACKEND: ${ALPHA_VECTOR_BACKEND:-pgvector}
+      ALPHA_GRAPH_BACKEND: ${ALPHA_GRAPH_BACKEND:-networkx}
+      ALPHA_POSTGRES_DSN: postgresql+psycopg://${POSTGRES_USER:-alpha}:${POSTGRES_PASSWORD:-alpha}@postgres:5432/${POSTGRES_DB:-alpha}
+      ALPHA_NEO4J_URI: bolt://neo4j:7687
+      ALPHA_NEO4J_USER: ${NEO4J_USER:-neo4j}
+      ALPHA_NEO4J_PASSWORD: ${ALPHA_NEO4J_PASSWORD:-alphapass}
+      ALPHA_STRICT_BACKENDS: ${ALPHA_STRICT_BACKENDS:-true}
+      ALPHA_SEC_USER_AGENT: ${ALPHA_SEC_USER_AGENT:-alpha-pipeline research contact@example.com}
+      ALPHA_API_KEY: ${ALPHA_API_KEY:-}
+      ALPHA_CORS_ORIGINS: ${ALPHA_CORS_ORIGINS:-}
+      ALPHA_MIN_SIGNAL_CONFIDENCE: ${ALPHA_MIN_SIGNAL_CONFIDENCE:-0.35}
+      ALPHA_BENCHMARK_TICKER: ${ALPHA_BENCHMARK_TICKER:-SPY}
+    volumes:
+      - app_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  neo4jdata:
+  app_data:

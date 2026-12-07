@@ -1,0 +1,154 @@
+"""LLM-based entity + relation extraction for the knowledge graph.
+
+Runs only on chunks that pass a relevance gate -- extracting relations from
+every chunk of every 10-K is expensive and mostly returns boilerplate.
+Entity resolution is intentionally simple (normalised name + label); replace
+`resolve` with a ticker/CIK-backed resolver before you trust cross-document
+joins.
+"""
+
+from __future__ import annotations
+
+import re
+
+from alpha.llm import LLM, get_llm
+from alpha.schemas import (
+    Chunk,
+    ExtractionResult,
+    GraphEdge,
+    GraphNode,
+    NodeLabel,
+)
+from alpha.utils import stable_id
+
+RELATION_VOCAB = [
+    "executive_of", "board_member_of", "subsidiary_of", "parent_of",
+    "supplier_to", "customer_of", "competitor_of", "operates_in",
+    "acquired", "invested_in", "reports_metric", "exposed_to", "mentions",
+]
+
+SYSTEM = (
+    "You extract a knowledge graph from financial documents. "
+    "You never infer facts that are not stated in the text. "
+    "You return JSON only, with no commentary."
+)
+
+PROMPT = """Extract entities and relationships from the excerpt below.
+
+Allowed node labels: Company, Person, Event, Industry, Metric
+Allowed relations: {relations}
+
+Rules:
+- Only extract relationships explicitly stated or unambiguously implied by the text.
+- Use the full name as written. Do not abbreviate or expand.
+- If a relationship's subject is the filing company, use its name: {company}
+- Return [] if the excerpt contains no extractable relationships.
+
+Return a JSON array where each element is:
+{{"source": {{"name": str, "label": str}},
+  "relation": str,
+  "target": {{"name": str, "label": str}},
+  "confidence": float between 0 and 1}}
+
+EXCERPT:
+{text}
+"""
+
+# chunks worth spending an LLM call on
+_SIGNAL_TERMS = re.compile(
+    r"\b(acquisition|acquired|merger|subsidiary|supplier|customer|competitor|"
+    r"partnership|joint venture|appointed|resigned|chief executive|chief financial|"
+    r"segment|guidance|contract|litigation|divest)\b",
+    re.IGNORECASE,
+)
+
+
+def is_extraction_worthy(chunk: Chunk) -> bool:
+    if chunk.meta.section and any(
+        k in chunk.meta.section.lower() for k in ("item 1", "item 7", "qa", "prepared")
+    ):
+        return bool(_SIGNAL_TERMS.search(chunk.text))
+    return len(_SIGNAL_TERMS.findall(chunk.text)) >= 2
+
+
+class RelationExtractor:
+    def __init__(self, llm: LLM | None = None) -> None:
+        self.llm = llm or get_llm()
+
+    def extract(self, chunk: Chunk, company: str | None = None) -> ExtractionResult:
+        prompt = PROMPT.format(
+            relations=", ".join(RELATION_VOCAB),
+            company=company or chunk.meta.ticker or "the filing company",
+            text=chunk.text[:6000],
+        )
+        raw = self.llm.complete(prompt, system=SYSTEM).json(default=[])
+        if not isinstance(raw, list):
+            return ExtractionResult()
+
+        nodes: dict[str, GraphNode] = {}
+        edges: list[GraphEdge] = []
+
+        for item in raw:
+            try:
+                src = self._node(item["source"])
+                tgt = self._node(item["target"])
+                relation = item["relation"]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if relation not in RELATION_VOCAB:
+                continue
+            nodes[src.node_id] = src
+            nodes[tgt.node_id] = tgt
+            edges.append(
+                GraphEdge(
+                    source_id=src.node_id,
+                    target_id=tgt.node_id,
+                    relation=relation,
+                    as_of=chunk.meta.as_of,
+                    doc_id=chunk.meta.doc_id,
+                    confidence=float(item.get("confidence", 0.7)),
+                    props={"chunk_id": chunk.meta.chunk_id},
+                )
+            )
+        return ExtractionResult(nodes=list(nodes.values()), edges=edges)
+
+    def extract_many(
+        self, chunks: list[Chunk], company: str | None = None, max_calls: int = 200
+    ) -> ExtractionResult:
+        nodes: dict[str, GraphNode] = {}
+        edges: list[GraphEdge] = []
+        calls = 0
+        for chunk in chunks:
+            if calls >= max_calls:
+                break
+            if not is_extraction_worthy(chunk):
+                continue
+            calls += 1
+            result = self.extract(chunk, company)
+            for n in result.nodes:
+                nodes[n.node_id] = n
+            edges.extend(result.edges)
+        return ExtractionResult(nodes=list(nodes.values()), edges=edges)
+
+    @staticmethod
+    def _node(raw: dict) -> GraphNode:
+        name = str(raw["name"]).strip()
+        label = NodeLabel(raw.get("label", "Company"))
+        if not name:
+            raise ValueError("empty entity name")
+        return GraphNode(node_id=resolve(name, label), label=label, name=name)
+
+
+_LEGAL_SUFFIX = re.compile(
+    r"\b(inc|incorporated|corp|corporation|llc|ltd|limited|plc|co|company|group|holdings)\b\.?",
+    re.IGNORECASE,
+)
+
+
+def resolve(name: str, label: NodeLabel) -> str:
+    """Canonical node id. Naive but deterministic -- swap for a ticker/CIK
+    resolver before relying on cross-document entity joins."""
+    canon = _LEGAL_SUFFIX.sub("", name.lower())
+    canon = re.sub(r"[^a-z0-9 ]", "", canon)
+    canon = " ".join(canon.split())
+    return stable_id(label.value, canon or name.lower())

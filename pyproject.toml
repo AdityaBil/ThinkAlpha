@@ -1,0 +1,80 @@
+[project]
+name = "alpha-pipeline"
+version = "0.1.0"
+description = "Extracting alpha from unstructured financial data"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "httpx>=0.27",
+    "selectolax>=0.3.21",
+    "networkx>=3.2",
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy>=2.0",
+]
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.34", "openai>=1.30", "voyageai>=0.2"]
+graph = ["neo4j>=5.20"]
+agent = ["langgraph>=0.1"]
+pdf = ["pypdfium2>=4.30"]
+prices = ["yfinance>=0.2.40"]
+store = ["psycopg[binary]>=3.1", "pgvector>=0.2.5"]
+orchestration = ["prefect>=2.19"]
+dl = ["torch>=2.2", "sentence-transformers>=3.0", "transformers>=4.40"]
+ml = ["scikit-learn>=1.4"]
+dev = ["pytest>=8.2", "ruff>=0.4", "mypy>=1.10"]
+all = [
+    "alpha-pipeline[llm,graph,agent,pdf,prices,store,orchestration,dl,ml,dev]",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["alpha*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501", "E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mypy]
+[[tool.mypy.overrides]]
+module = [
+    "anthropic",
+    "anthropic.*",
+    "openai",
+    "openai.*",
+    "voyageai",
+    "voyageai.*",
+    "neo4j",
+    "neo4j.*",
+    "sentence_transformers",
+    "sentence_transformers.*",
+    "transformers",
+    "transformers.*",
+    "sklearn",
+    "sklearn.*",
+    "langgraph",
+    "langgraph.*",
+    "prefect",
+    "prefect.*",
+    "pypdfium2",
+    "pypdfium2.*",
+    "yfinance",
+    "yfinance.*",
+    "networkx",
+    "networkx.*",
+    "psycopg",
+    "psycopg.*",
+    "pgvector",
+    "pgvector.*",
+]
+ignore_missing_imports = true

@@ -1,0 +1,2 @@
+# Single source of truth is pyproject.toml
+-e .[dev,llm,prices,store,orchestration,dl,ml]

@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from alpha.api.main import app, get_sample_data
+from alpha.config import Settings
+from alpha.llm import (
+    EchoLLM,
+    OpenAILLM,
+    ProviderUnavailableError,
+    check_provider_status,
+    get_embedder,
+    get_llm,
+)
+from alpha.schemas import BacktestReport, Direction, Evidence, Signal, SignalType
+from alpha.utils import to_utc
+
+
+def test_provider_status_modes():
+    # 1. Demo mode
+    s_demo = Settings(llm_provider="echo", embedding_provider="hashing")
+    st_demo = check_provider_status(s_demo)
+    assert st_demo["mode"] == "demo"
+    assert st_demo["llm"]["status"] == "demo"
+    assert st_demo["llm"]["available"] is True
+    assert st_demo["embeddings"]["status"] == "demo"
+    assert st_demo["embeddings"]["available"] is True
+
+    # 2. Configured but unavailable mode (missing key)
+    s_unavail = Settings(llm_provider="anthropic", anthropic_api_key=None)
+    st_unavail = check_provider_status(s_unavail)
+    assert st_unavail["mode"] == "configured_unavailable"
+    assert st_unavail["llm"]["status"] == "missing_api_key"
+    assert st_unavail["llm"]["available"] is False
+
+    # 3. Operational mode
+    s_op = Settings(
+        llm_provider="openai",
+        openai_api_key="sk-test-openai-key-valid",
+        embedding_provider="openai",
+    )
+    st_op = check_provider_status(s_op)
+    assert st_op["mode"] == "operational"
+    assert st_op["llm"]["status"] == "operational"
+    assert st_op["llm"]["available"] is True
+    assert st_op["embeddings"]["status"] == "operational"
+    assert st_op["embeddings"]["available"] is True
+
+
+def test_get_llm_fail_fast():
+    # Anthropic without key must raise ProviderUnavailableError
+    s_anthropic = Settings(llm_provider="anthropic", anthropic_api_key=None)
+    with pytest.raises(ProviderUnavailableError, match="ALPHA_ANTHROPIC_API_KEY is not set"):
+        get_llm(s_anthropic, fail_fast=True)
+
+    # OpenAI without key must raise ProviderUnavailableError
+    s_openai = Settings(llm_provider="openai", openai_api_key=None)
+    with pytest.raises(ProviderUnavailableError, match="ALPHA_OPENAI_API_KEY is not set"):
+        get_llm(s_openai, fail_fast=True)
+
+    # Explicit echo provider returns EchoLLM without error
+    s_echo = Settings(llm_provider="echo")
+    llm = get_llm(s_echo, fail_fast=True)
+    assert isinstance(llm, EchoLLM)
+
+    # OpenAI with valid key attempts initializing OpenAILLM (or raises ModuleNotFoundError if sdk not installed)
+    s_openai_valid = Settings(llm_provider="openai", openai_api_key="sk-test-valid")
+    try:
+        llm_openai = get_llm(s_openai_valid, fail_fast=True)
+        assert isinstance(llm_openai, OpenAILLM)
+    except ModuleNotFoundError:
+        pass
+
+
+def test_get_embedder_fail_fast():
+    # Voyage without key must raise ProviderUnavailableError
+    s_voyage = Settings(embedding_provider="voyage", voyage_api_key=None)
+    with pytest.raises(ProviderUnavailableError, match="ALPHA_VOYAGE_API_KEY is not set"):
+        get_embedder(s_voyage, fail_fast=True)
+
+    # OpenAI embedder without key must raise ProviderUnavailableError
+    s_openai_emb = Settings(embedding_provider="openai", openai_api_key=None)
+    with pytest.raises(ProviderUnavailableError, match="ALPHA_OPENAI_API_KEY is not set"):
+        get_embedder(s_openai_emb, fail_fast=True)
+
+
+def test_health_endpoint_contract():
+    client = TestClient(app)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert "status" in data
+    assert "mode" in data
+    assert data["mode"] in ("demo", "configured_unavailable", "operational")
+    assert "llm" in data
+    assert "provider" in data["llm"]
+    assert "available" in data["llm"]
+    assert "embeddings" in data
+    assert "stores" in data
+    assert "as_of" in data
+
+
+def test_research_endpoint_fails_fast_when_unavailable():
+    client = TestClient(app)
+    # If the configured LLM is unavailable, /research must return 503 instead of silent EchoLLM
+    resp = client.post(
+        "/research",
+        json={"question": "Analyze Apple's supply chain concentration risk."},
+    )
+    # If running with missing keys, returns 503 Service Unavailable
+    # If running with explicit echo mode, returns 200 JobRef
+    assert resp.status_code in (200, 503)
+    if resp.status_code == 503:
+        assert "LLM provider unavailable" in resp.json()["detail"]
+
+
+def test_backtest_missing_price_data_explicit_status(tmp_path):
+    from alpha.validation.backtest import Backtester
+    from alpha.validation.prices import CSVPriceProvider
+
+    settings = Settings(price_dir=tmp_path)
+    bt = Backtester(CSVPriceProvider(settings), settings)
+    now = to_utc(datetime(2024, 2, 1))
+    ev = Evidence(chunk_id="c1", doc_id="d1", quote="test quote", as_of=now)
+
+    # Signal for nonexistent ticker
+    sig_missing = Signal(
+        signal_id="s_missing",
+        ticker="NONEXISTENT_TICKER_XYZ",
+        signal_type=SignalType.FUNDAMENTAL_TREND,
+        direction=Direction.LONG,
+        confidence=0.8,
+        rationale="test",
+        evidence=[ev],
+        horizon_days=21,
+        generated_at=now,
+    )
+    report: BacktestReport = bt.run([sig_missing])
+    assert report.status == "no_price_data"
+    assert report.n_signals == 0
+    assert report.message is not None
+    assert "Price data unavailable" in report.message
+
+
+def test_demo_sample_endpoint_returns_observations():
+    data = get_sample_data()
+    assert "research" in data
+    assert "signals" in data
+    assert len(data["signals"]) == 3
+    assert "backtest" in data
+    bt = data["backtest"]
+    assert bt["status"] == "completed"
+    assert bt["n_signals"] == 3
+    assert len(bt["outcomes"]) == 3

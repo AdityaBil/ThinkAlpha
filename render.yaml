@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: thinkalpha
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: thinkalpha-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: ALPHA_LLM_PROVIDER
+        value: anthropic
+      - key: ALPHA_LLM_MODEL
+        value: claude-sonnet-4-5
+      - key: ALPHA_ANTHROPIC_API_KEY
+        sync: false
+      - key: ALPHA_EMBEDDING_PROVIDER
+        value: voyage
+      - key: ALPHA_EMBEDDING_MODEL
+        value: voyage-finance-2
+      - key: ALPHA_EMBEDDING_DIM
+        value: "1024"
+      - key: ALPHA_VOYAGE_API_KEY
+        sync: false
+      - key: ALPHA_VECTOR_BACKEND
+        value: memory
+      - key: ALPHA_GRAPH_BACKEND
+        value: networkx
+      - key: ALPHA_SEC_USER_AGENT
+        sync: false
+      - key: ALPHA_API_KEY
+        generateValue: true
