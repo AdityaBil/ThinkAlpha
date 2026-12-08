@@ -397,7 +397,8 @@ class VoyageEmbedder:
             res = self._client.embed(
                 batch, model=self._model, input_type="query" if is_query else "document"
             )
-            out.extend(res.embeddings)
+            # voyageai types res.embeddings as list[list[float]] | list[list[int]]
+            out.extend([float(v) for v in vec] for vec in res.embeddings)
         return out
 
 

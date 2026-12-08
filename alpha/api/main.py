@@ -11,8 +11,9 @@ import hmac
 import logging
 import re
 import time
+from bisect import bisect_right
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Literal, cast
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
@@ -22,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from alpha.config import ROOT, Settings, get_settings
-from alpha.llm import check_provider_status
+from alpha.llm import ProviderUnavailableError, check_provider_status
 from alpha.pipeline import AlphaPipeline
 from alpha.schemas import (
     AgentStep,
@@ -39,6 +40,7 @@ from alpha.schemas import (
 )
 from alpha.storage.repository import JobRepository, SignalRepository, check_db_connection
 from alpha.utils import get_logger, log_event, to_utc, utcnow
+from alpha.validation.backtest import Backtester
 
 logger = get_logger("api")
 
@@ -52,11 +54,26 @@ def _as_job_status(status: str) -> JobStatusLiteral:
 
 
 _init_error: str | None = None
+_provider_init_error: str | None = None
 try:
     pipeline: AlphaPipeline = AlphaPipeline.build()
+except ProviderUnavailableError as exc:
+    _provider_init_error = str(exc)
+    pipeline = AlphaPipeline.build(Settings(llm_provider="echo", embedding_provider="hashing"))
 except Exception as exc:
     _init_error = str(exc)
     pipeline = AlphaPipeline.build(Settings(llm_provider="echo", embedding_provider="hashing"))
+
+
+def _provider_error_for_mode(mode: str) -> str | None:
+    """Return startup/config error when the active mode cannot run on the loaded pipeline."""
+    if _init_error:
+        return _init_error
+    if mode == "configured_unavailable":
+        return _provider_init_error or "Configured provider is unavailable due to missing credentials"
+    if mode == "operational" and _provider_init_error:
+        return _provider_init_error
+    return None
 
 job_repo: JobRepository = JobRepository()
 signal_repo: SignalRepository = SignalRepository()
@@ -214,8 +231,9 @@ def health() -> dict:
     settings = get_settings()
     provider_info = check_provider_status(settings)
     mode = provider_info["mode"]
+    provider_err = _provider_error_for_mode(mode)
 
-    status = "ok" if mode in ("operational", "demo") and not _init_error else "degraded"
+    status = "ok" if mode in ("operational", "demo") and not provider_err else "degraded"
     payload = {
         "status": status,
         "mode": mode,
@@ -229,8 +247,8 @@ def health() -> dict:
             "graph": settings.graph_backend,
         },
     }
-    if _init_error or mode == "configured_unavailable":
-        payload["error"] = _init_error or "Configured provider is unavailable due to missing credentials"
+    if provider_err:
+        payload["error"] = provider_err
     return payload
 
 
@@ -245,7 +263,8 @@ def ready() -> JSONResponse:
     if settings.graph_backend == "neo4j" and hasattr(pipeline.graph, "ping"):
         graph_ok, graph_err = pipeline.graph.ping()
 
-    providers_ok = mode in ("operational", "demo") and not _init_error
+    provider_err = _provider_error_for_mode(mode)
+    providers_ok = mode in ("operational", "demo") and not provider_err
     is_ready = providers_ok and db_ok and graph_ok
     payload: dict[str, object] = {
         "status": "ready" if is_ready else "not_ready",
@@ -258,7 +277,7 @@ def ready() -> JSONResponse:
     }
     errors = {}
     if not providers_ok:
-        errors["providers"] = _init_error or "Configured provider credentials missing"
+        errors["providers"] = provider_err or "Configured provider credentials missing"
     if not db_ok and db_err:
         errors["database"] = db_err
     if not graph_ok and graph_err:
@@ -287,11 +306,9 @@ TICKER_CIK_MAP: dict[str, str] = {
 def ingest_sec(req: IngestSECRequest) -> dict:
     settings = get_settings()
     provider_info = check_provider_status(settings)
-    if req.build_graph and (provider_info["mode"] == "configured_unavailable" or _init_error):
-        err_detail = _init_error or (
-            f"Configured LLM provider '{settings.llm_provider}' is unavailable for graph extraction."
-        )
-        raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {err_detail}")
+    provider_err = _provider_error_for_mode(provider_info["mode"])
+    if req.build_graph and provider_err:
+        raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {provider_err}")
 
     cik = req.cik.strip()
     ticker = (req.ticker or "").strip().upper()
@@ -319,12 +336,9 @@ def ingest_sec(req: IngestSECRequest) -> dict:
 def start_research(req: ResearchRequest, background: BackgroundTasks) -> JobRef:
     settings = get_settings()
     provider_info = check_provider_status(settings)
-    if provider_info["mode"] == "configured_unavailable" or _init_error:
-        err_detail = _init_error or (
-            f"Configured provider '{settings.llm_provider}' is unavailable: missing API key. "
-            f"Provide credentials or set ALPHA_LLM_PROVIDER='echo' for demo mode."
-        )
-        raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {err_detail}")
+    provider_err = _provider_error_for_mode(provider_info["mode"])
+    if provider_err:
+        raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {provider_err}")
 
     job, created = job_repo.create_job(
         question=req.question,
@@ -616,10 +630,47 @@ We extract a **net positive stance** on structural margin expansion over a 21-da
     )
 
 
+class _SamplePriceProvider:
+    """Deterministic in-memory prices for /demo/sample when local CSV snapshots are absent."""
+
+    def __init__(self) -> None:
+        self._series: dict[str, list[tuple[date, float]]] = {}
+        start = date(2024, 7, 1)
+        for ticker, base, step in (("AAPL", 215.0, 0.25), ("SPY", 530.0, 0.35)):
+            bars: list[tuple[date, float]] = []
+            for offset in range(110):
+                d = start + timedelta(days=offset)
+                if d.weekday() < 5:
+                    wobble = ((offset % 7) - 3) * 0.4
+                    bars.append((d, round(base + len(bars) * step + wobble, 2)))
+            self._series[ticker] = bars
+
+    def history(
+        self, ticker: str, *, end: datetime | None = None, lookback_days: int = 90
+    ) -> list[tuple[date, float]]:
+        bars = self._series.get(ticker.upper(), [])
+        if not bars:
+            return []
+        end_date = (end or utcnow()).date()
+        start_date = end_date - timedelta(days=lookback_days)
+        return [(d, p) for d, p in bars if start_date <= d <= end_date]
+
+    def price_on_or_after(self, ticker: str, when: date) -> tuple[date, float] | None:
+        bars = self._series.get(ticker.upper(), [])
+        if not bars:
+            return None
+        idx = bisect_right([d for d, _ in bars], when - timedelta(days=1))
+        return bars[idx] if idx < len(bars) else None
+
+
 @app.get("/demo/sample")
 def get_sample_data() -> dict:
     sample = _build_sample_research()
     backtest_rep = pipeline.backtest(sample.signals)
+    if backtest_rep.status == "no_price_data":
+        backtest_rep = Backtester(
+            prices=_SamplePriceProvider(), settings=pipeline.settings
+        ).run(sample.signals)
     return {
         "research": sample.model_dump(mode="json"),
         "signals": [s.model_dump(mode="json") for s in sample.signals],
@@ -652,3 +703,4 @@ def seed_demo_job() -> dict:
 _frontend_dist = ROOT / "frontend" / "dist"
 if _frontend_dist.is_dir():
     app.mount("/", StaticFiles(directory=str(_frontend_dist), html=True), name="frontend")
+

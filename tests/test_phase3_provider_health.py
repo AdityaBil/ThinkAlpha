@@ -156,3 +156,38 @@ def test_demo_sample_endpoint_returns_observations():
     assert bt["status"] == "completed"
     assert bt["n_signals"] == 3
     assert len(bt["outcomes"]) == 3
+
+
+def test_demo_sample_falls_back_when_price_csvs_missing(tmp_path):
+    from unittest.mock import patch
+
+    import alpha.api.main as api_main
+    from alpha.validation.prices import CSVPriceProvider
+
+    with patch.object(api_main.pipeline, "prices", CSVPriceProvider(Settings(price_dir=tmp_path))):
+        data = get_sample_data()
+
+    bt = data["backtest"]
+    assert bt["status"] == "completed"
+    assert bt["n_signals"] == 3
+    assert len(bt["outcomes"]) == 3
+
+
+def test_voyage_embedder_normalizes_int_or_float_embeddings(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from alpha.llm import VoyageEmbedder
+
+    class _FakeVoyageClient:
+        def __init__(self, api_key: str | None = None) -> None:
+            self.api_key = api_key
+
+        def embed(self, texts, model: str, input_type: str):
+            return SimpleNamespace(embeddings=[[1, 2], [0.5, 1.5]])
+
+    monkeypatch.setitem(sys.modules, "voyageai", SimpleNamespace(Client=_FakeVoyageClient))
+    emb = VoyageEmbedder(Settings(embedding_provider="voyage", voyage_api_key="va-test", embedding_dim=2))
+    vectors = emb.embed(["a", "b"], is_query=True)
+    assert vectors == [[1.0, 2.0], [0.5, 1.5]]
+    assert all(isinstance(v, float) for row in vectors for v in row)

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime
+
+# Default tests to offline demo providers when no environment override is provided;
+# tests exercising fail-fast credential checks pass explicit Settings(...) overrides.
+os.environ.setdefault("ALPHA_LLM_PROVIDER", "echo")
+os.environ.setdefault("ALPHA_EMBEDDING_PROVIDER", "hashing")
 
 import pytest
 

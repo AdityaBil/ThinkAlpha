@@ -139,3 +139,21 @@ def test_pipeline_hydrate_bm25_loads_existing_chunks(tmp_path):
     pipeline.hydrate_bm25()
     assert len(pipeline.retriever.bm25._docs) == 1
     assert isinstance(HashingEmbedder(dim=16).dim, int)
+
+
+def test_ready_endpoint_allows_demo_and_blocks_operational_after_startup_fallback():
+    client = TestClient(api_main.app)
+    demo = Settings(llm_provider="echo", embedding_provider="hashing")
+    operational = Settings(
+        llm_provider="anthropic",
+        anthropic_api_key="sk-test-key",
+        embedding_provider="hashing",
+    )
+
+    with patch.object(api_main, "_provider_init_error", "missing key at startup"):
+        with patch.object(api_main, "get_settings", return_value=demo):
+            assert client.get("/ready").status_code == 200
+            assert client.get("/health").json()["status"] == "ok"
+        with patch.object(api_main, "get_settings", return_value=operational):
+            assert client.get("/ready").status_code == 503
+            assert client.get("/health").json()["status"] == "degraded"
