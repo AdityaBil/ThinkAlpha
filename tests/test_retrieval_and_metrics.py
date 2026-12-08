@@ -77,7 +77,9 @@ def test_information_coefficient_detects_ordering():
 
 
 def test_sharpe_zero_on_constant_returns():
+    assert metrics.stdev([0.01] * 10) == 0.0
     assert metrics.sharpe([0.01] * 10, 21) == 0.0
+    assert metrics.sharpe([0.03] * 7, 21) == 0.0
 
 
 def test_sentence_transformer_embedder_interface():
@@ -152,3 +154,4 @@ def test_finbert_sentiment_dual_source():
     # Verify separate attribution in notes
     assert "LLM tone:" in (analysis.notes or "")
     assert "FinBERT tone:" in (analysis.notes or "")
+

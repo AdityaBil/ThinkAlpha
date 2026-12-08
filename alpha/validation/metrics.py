@@ -15,14 +15,14 @@ TRADING_DAYS = 252
 
 
 def mean(xs: list[float]) -> float:
-    return sum(xs) / len(xs) if xs else 0.0
+    return math.fsum(xs) / len(xs) if xs else 0.0
 
 
 def stdev(xs: list[float]) -> float:
-    if len(xs) < 2:
+    if len(xs) < 2 or all(x == xs[0] for x in xs):
         return 0.0
     mu = mean(xs)
-    return math.sqrt(sum((x - mu) ** 2 for x in xs) / (len(xs) - 1))
+    return math.sqrt(math.fsum((x - mu) ** 2 for x in xs) / (len(xs) - 1))
 
 
 def rank(xs: list[float]) -> list[float]:
@@ -55,11 +55,12 @@ def spearman(a: list[float], b: list[float]) -> float:
 def sharpe(returns: list[float], holding_days: float) -> float:
     if len(returns) < 2 or holding_days <= 0:
         return 0.0
+    mu = mean(returns)
     sd = stdev(returns)
-    if sd == 0:
+    if sd == 0 or sd <= 1e-12 * abs(mu):
         return 0.0
     periods_per_year = TRADING_DAYS / holding_days
-    return (mean(returns) / sd) * math.sqrt(periods_per_year)
+    return (mu / sd) * math.sqrt(periods_per_year)
 
 
 def hit_rate(hits: list[bool]) -> float:
