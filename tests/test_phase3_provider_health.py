@@ -198,7 +198,7 @@ def test_gemini_provider_status_and_fail_fast():
     st_missing = check_provider_status(s_missing)
     assert st_missing["mode"] == "configured_unavailable"
     assert st_missing["llm"]["status"] == "missing_api_key"
-    assert st_missing["llm"]["model"] == "gemini-2.5-flash"
+    assert st_missing["llm"]["model"] == "gemini-3.8-flash"
     assert st_missing["embeddings"]["status"] == "missing_api_key"
     assert st_missing["embeddings"]["model"] == "gemini-embedding-001"
 
@@ -279,7 +279,7 @@ def test_gemini_openai_llm_and_embedder_wiring(monkeypatch):
         tools=[{"name": "calculator", "description": "calc", "input_schema": {"type": "object"}}],
     )
     assert captured["client_kwargs"]["base_url"] == GEMINI_OPENAI_BASE_URL
-    assert captured["chat_kwargs"]["model"] == "gemini-2.5-flash"
+    assert captured["chat_kwargs"]["model"] == "gemini-3.8-flash"
     assert captured["chat_kwargs"]["tools"] == [
         {
             "type": "function",
@@ -300,3 +300,126 @@ def test_gemini_openai_llm_and_embedder_wiring(monkeypatch):
     assert captured["embed_calls"][0]["model"] == "gemini-embedding-001"
     assert captured["embed_calls"][0]["dimensions"] == 2
     assert vecs[0] == pytest.approx([0.6, 0.8])
+
+
+def test_gemini_not_found_model_fallback_and_discovery(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from alpha.llm import OpenAIEmbedder
+
+    class _DummyError(Exception):
+        pass
+
+    class _FakeNotFoundError(Exception):
+        pass
+
+    attempts: list[tuple[str, str]] = []
+    mode_state = {"discovered": ["models/gemini-3.7-flash", "models/gemini-embedding-001"]}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create_chat)
+            )
+            self.embeddings = SimpleNamespace(create=self._create_embeddings)
+            self.models = SimpleNamespace(list=self._list_models)
+
+        def _list_models(self):
+            if mode_state["discovered"] is None:
+                raise RuntimeError("list unavailable")
+            return SimpleNamespace(data=[SimpleNamespace(id=m) for m in mode_state["discovered"]])
+
+        def _create_chat(self, **kwargs):
+            model = kwargs["model"]
+            attempts.append(("chat", model))
+            if model in ("gemini-2.5-flash", "gemini-3.6-flash"):
+                raise _FakeNotFoundError("Error code: 404")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="fallback-ok", tool_calls=[]))],
+                usage=SimpleNamespace(total_tokens=10),
+            )
+
+        def _create_embeddings(self, **kwargs):
+            model = kwargs["model"]
+            attempts.append(("emb", model))
+            if model == "text-embedding-004":
+                raise _FakeNotFoundError("Error code: 404")
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[3.0, 4.0]) for _ in kwargs["input"]]
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            OpenAI=_FakeOpenAI,
+            NotFoundError=_FakeNotFoundError,
+            RateLimitError=_DummyError,
+            APIConnectionError=_DummyError,
+            InternalServerError=_DummyError,
+            APITimeoutError=_DummyError,
+        ),
+    )
+
+    # 1. Retired Gemini model uses live model discovery and persists active model
+    s_retired = Settings(
+        llm_provider="gemini",
+        llm_model="gemini-2.5-flash",
+        gemini_api_key="gm-key",
+        embedding_provider="gemini",
+        embedding_model="text-embedding-004",
+        embedding_dim=2,
+    )
+    llm = get_llm(s_retired)
+    r1 = llm.complete("hi")
+    r2 = llm.complete("again")
+    assert r1.text == "fallback-ok"
+    assert r2.text == "fallback-ok"
+    assert attempts == [("chat", "gemini-2.5-flash"), ("chat", "gemini-3.7-flash"), ("chat", "gemini-3.7-flash")]
+
+    # 2. Static fallback works even if models.list() raises
+    attempts.clear()
+    mode_state["discovered"] = None
+    llm_static = get_llm(s_retired)
+    assert llm_static.complete("static").text == "fallback-ok"
+    assert attempts == [("chat", "gemini-2.5-flash"), ("chat", "gemini-3.8-flash")]
+
+    # 3. Embedding fallback switches from retired model to gemini-embedding-001
+    attempts.clear()
+    emb = get_embedder(s_retired)
+    assert isinstance(emb, OpenAIEmbedder)
+    vecs = emb.embed(["hello"])
+    assert vecs[0] == pytest.approx([0.6, 0.8])
+    assert attempts == [("emb", "text-embedding-004"), ("emb", "gemini-embedding-001")]
+
+    # 4. Non-Gemini OpenAI provider does not silently switch models
+    s_openai = Settings(
+        llm_provider="openai",
+        llm_model="gpt-does-not-exist",
+        openai_api_key="sk-test",
+    )
+    llm_openai = get_llm(s_openai)
+    monkeypatch.setattr(llm_openai, "_client", SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **kw: (_ for _ in ()).throw(_FakeNotFoundError("Error code: 404"))
+            )
+        )
+    ))
+    with pytest.raises(_FakeNotFoundError):
+        llm_openai.complete("hello")
+
+
+def test_vector_store_search_empty_skips_embedder():
+    from alpha.knowledge.vector_store import InMemoryVectorStore
+    from alpha.schemas import RetrievalQuery
+
+    class _ExplodingEmbedder:
+        dim = 4
+
+        def embed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+            raise AssertionError("embed() should not be called on an empty store")
+
+    store = InMemoryVectorStore(_ExplodingEmbedder())
+    assert store.search(RetrievalQuery(text="AAPL revenue")) == []

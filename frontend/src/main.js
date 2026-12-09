@@ -134,6 +134,8 @@ function bindIngestion() {
     event.preventDefault();
     const button = document.getElementById('btn-submit-ingest');
     const banner = document.getElementById('ingest-result-banner');
+    banner.hidden = true;
+    banner.classList.remove('error');
     button.disabled = true;
     button.textContent = 'Fetching…';
     try {
@@ -148,11 +150,17 @@ function bindIngestion() {
           build_graph: document.getElementById('ingest-graph').checked,
         }),
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        throw new Error(
+          await extractErrorMessage(response, 'Could not fetch filings. Check your SEC user agent and backend connection.'),
+        );
+      }
       const data = await response.json();
       banner.textContent = `Fetched ${data.chunks_indexed} chunks and ${data.graph_edges} relationships.`;
-    } catch {
-      banner.textContent = 'Could not fetch filings. Check your SEC user agent and backend connection.';
+    } catch (err) {
+      banner.classList.add('error');
+      const fallback = 'Could not fetch filings. Check your SEC user agent and backend connection.';
+      banner.textContent = err instanceof Error && err.message && err.message !== 'Failed to fetch' ? err.message : fallback;
     } finally {
       banner.hidden = false;
       button.disabled = false;
@@ -169,14 +177,68 @@ async function loadSampleData(showFeedback = false) {
   if (showFeedback) { const button = document.getElementById('btn-seed-sample'); const original = button.textContent; button.textContent = 'Loaded'; setTimeout(() => { button.textContent = original; }, 1400); }
 }
 
-async function runResearch(ticker, cutoff, question) {
-  const tracker = document.getElementById('job-tracker'); const submit = document.getElementById('btn-start-research'); tracker.hidden = false; submit.disabled = true; setTracker('Preparing research', 'Collecting point-in-time evidence…');
-  try { const response = await apiFetch('/research', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticker, question, as_of: cutoff ? new Date(`${cutoff}T16:45:00Z`).toISOString() : null }) }); if (!response.ok) throw new Error(`HTTP ${response.status}`); const job = await response.json(); await pollResearch(job.job_id); }
-  catch { setTracker('Using sample readout', 'The live research request needs a configured provider and indexed filings.'); await new Promise((resolve) => setTimeout(resolve, 900)); }
-  finally { tracker.hidden = true; submit.disabled = false; }
+async function extractErrorMessage(response, fallback) {
+  try {
+    const payload = await response.json();
+    if (payload && typeof payload.detail === 'string' && payload.detail.trim()) {
+      return payload.detail;
+    }
+    if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+      return payload.error;
+    }
+  } catch {
+    // ignore non-JSON error payloads
+  }
+  return `${fallback} (HTTP ${response.status})`;
 }
 
-async function pollResearch(jobId) { for (let attempt = 0; attempt < 120; attempt += 1) { await new Promise((resolve) => setTimeout(resolve, 900)); const response = await apiFetch(`/research/${jobId}`); if (!response.ok) throw new Error(`HTTP ${response.status}`); const data = await response.json(); if (data.status === 'running') setTracker('Researching', 'Retrieving documents and comparing evidence…'); if (data.status === 'error') throw new Error(data.error || 'Research failed'); if (data.report_markdown) { appState.currentResearch = data; appState.signals = data.signals || []; renderAll(); return; } } throw new Error('Research timed out'); }
+async function runResearch(ticker, cutoff, question) {
+  const tracker = document.getElementById('job-tracker');
+  const submit = document.getElementById('btn-start-research');
+  let failed = false;
+  tracker.hidden = false;
+  tracker.classList.remove('error');
+  submit.disabled = true;
+  setTracker('Preparing research', 'Collecting point-in-time evidence…');
+  try {
+    const response = await apiFetch('/research', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticker, question, as_of: cutoff ? new Date(`${cutoff}T16:45:00Z`).toISOString() : null }),
+    });
+    if (!response.ok) throw new Error(await extractErrorMessage(response, 'Research request failed'));
+    const job = await response.json();
+    await pollResearch(job.job_id);
+  } catch (err) {
+    failed = true;
+    tracker.classList.add('error');
+    const message = err instanceof Error && err.message && err.message !== 'Failed to fetch'
+      ? err.message
+      : 'Could not reach the backend server. Check that the service is running and try again.';
+    setTracker('Research failed', message);
+  } finally {
+    if (!failed) tracker.hidden = true;
+    submit.disabled = false;
+  }
+}
+
+async function pollResearch(jobId) {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const response = await apiFetch(`/research/${jobId}`);
+    if (!response.ok) throw new Error(await extractErrorMessage(response, 'Research failed'));
+    const data = await response.json();
+    if (data.status === 'running') setTracker('Researching', 'Retrieving documents and comparing evidence…');
+    if (data.status === 'error') throw new Error(data.error || 'Research failed');
+    if (data.report_markdown) {
+      appState.currentResearch = data;
+      appState.signals = data.signals || [];
+      renderAll();
+      return;
+    }
+  }
+  throw new Error('Research timed out');
+}
 function setTracker(title, copy) { document.getElementById('tracker-status-label').textContent = title; document.getElementById('tracker-subtext').textContent = copy; }
 
 function renderAll() { renderOverview(); renderSignals(); renderValidation(); document.getElementById('nav-signals-count').textContent = appState.signals.length; }

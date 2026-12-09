@@ -24,8 +24,21 @@ logger = get_logger("llm")
 _T = TypeVar("_T")
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-DEFAULT_GEMINI_LLM_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_LLM_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+GEMINI_LLM_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash",
+    "gemini-2.5-flash-lite",
+)
+GEMINI_EMBEDDING_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-embedding-001",
+    "gemini-embedding-2",
+)
 
 
 @runtime_checkable
@@ -271,6 +284,136 @@ def _l2_normalize(vec: list[float]) -> list[float]:
     return [v / norm for v in vec]
 
 
+def _is_not_found_error(exc: Exception, openai_mod: Any) -> bool:
+    not_found_cls = getattr(openai_mod, "NotFoundError", None)
+    return isinstance(not_found_cls, type) and isinstance(exc, not_found_cls)
+
+
+def _discover_gemini_models(client: Any, *, kind: str) -> list[str]:
+    """List and rank active Gemini chat or embedding models via OpenAI-compat endpoint."""
+    try:
+        resp = client.models.list()
+    except Exception:
+        return []
+    items = getattr(resp, "data", resp)
+    if items is None:
+        return []
+
+    excluded_tokens = (
+        "embedding",
+        "imagen",
+        "veo",
+        "tts",
+        "audio",
+        "robotics",
+        "computer-use",
+        "lyria",
+        "aqa",
+        "bison",
+        "gecko",
+    )
+    ranked: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        raw_id = getattr(item, "id", None)
+        if raw_id is None and isinstance(item, dict):
+            raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        mid = raw_id.strip().removeprefix("models/")
+        ml = mid.lower()
+        if mid in seen:
+            continue
+        seen.add(mid)
+        if kind == "embedding":
+            if "embedding" not in ml:
+                continue
+            tier = 0 if "gemini-embedding" in ml else 1
+            ranked.append((tier, mid))
+        else:
+            if "gemini" not in ml or any(tok in ml for tok in excluded_tokens):
+                continue
+            if "image" in ml:
+                continue
+            if "flash" in ml and "lite" not in ml and "preview" not in ml and "exp" not in ml:
+                tier = 0
+            elif "flash-lite" in ml and "preview" not in ml and "exp" not in ml:
+                tier = 1
+            elif "flash" in ml:
+                tier = 2
+            else:
+                tier = 3
+            ranked.append((tier, mid))
+
+    ranked.sort(key=lambda pair: pair[1], reverse=True)
+    ranked.sort(key=lambda pair: pair[0])
+    return [mid for _, mid in ranked]
+
+
+def _call_openai_with_gemini_fallback(
+    call_for_model: Callable[[str], _T],
+    *,
+    provider: str,
+    initial_model: str,
+    fallback_models: tuple[str, ...],
+    client: Any,
+    kind: str,
+    max_retries: int,
+) -> tuple[_T, str]:
+    """Invoke OpenAI-compatible call, falling back across active Gemini models on 404."""
+    import openai
+
+    def _invoke(model_name: str) -> _T:
+        return _retry_openai_call(
+            lambda: call_for_model(model_name),
+            provider=provider,
+            model=model_name,
+            max_retries=max_retries,
+        )
+
+    try:
+        return _invoke(initial_model), initial_model
+    except Exception as exc:
+        if provider != "gemini" or not _is_not_found_error(exc, openai):
+            raise
+        last_exc: Exception = exc
+
+    tried: set[str] = {initial_model}
+    discovered = _discover_gemini_models(client, kind=kind)
+    candidates: list[str] = []
+    if discovered:
+        for m in fallback_models:
+            if m in discovered and m not in tried and m not in candidates:
+                candidates.append(m)
+        for m in discovered:
+            if m not in tried and m not in candidates:
+                candidates.append(m)
+    for m in fallback_models:
+        if m not in tried and m not in candidates:
+            candidates.append(m)
+
+    for candidate in candidates:
+        tried.add(candidate)
+        try:
+            result = _invoke(candidate)
+        except Exception as fallback_exc:
+            if not _is_not_found_error(fallback_exc, openai):
+                raise
+            last_exc = fallback_exc
+            continue
+        log_event(
+            logger,
+            logging.WARNING,
+            "gemini_model_fallback",
+            kind=kind,
+            previous_model=initial_model,
+            fallback_model=candidate,
+        )
+        return result, candidate
+
+    raise last_exc
+
+
 class OpenAILLM:
     def __init__(self, settings: Settings) -> None:
         self._s = settings
@@ -301,13 +444,22 @@ class OpenAILLM:
         if tools:
             kwargs["tools"] = [_to_openai_tool(t) for t in tools]
 
+        def _call_chat(model_name: str) -> Any:
+            req_kwargs = dict(kwargs)
+            req_kwargs["model"] = model_name
+            return self._client.chat.completions.create(**req_kwargs)
+
         t0 = time.perf_counter()
-        resp = _retry_openai_call(
-            lambda: self._client.chat.completions.create(**kwargs),
+        resp, active_model = _call_openai_with_gemini_fallback(
+            _call_chat,
             provider=self._provider,
-            model=self._model,
+            initial_model=self._model,
+            fallback_models=GEMINI_LLM_FALLBACK_MODELS,
+            client=self._client,
+            kind="llm",
             max_retries=self._max_retries,
         )
+        self._model = active_model
         choice = resp.choices[0].message
         calls = []
         if getattr(choice, "tool_calls", None):
@@ -506,23 +658,32 @@ class OpenAIEmbedder:
         self._max_retries = getattr(settings, "llm_max_retries", 3)
         self.dim = settings.embedding_dim
 
-    def _embed_batch(self, batch: list[str]) -> Any:
+    def _embed_batch(self, batch: list[str], *, model: str | None = None) -> Any:
+        target_model = model or self._model
         if self._provider == "gemini":
             return self._client.embeddings.create(
-                input=batch, model=self._model, dimensions=self.dim
+                input=batch, model=target_model, dimensions=self.dim
             )
-        return self._client.embeddings.create(input=batch, model=self._model)
+        return self._client.embeddings.create(input=batch, model=target_model)
+
+    def _embed_batch_with_fallback(self, batch: list[str]) -> Any:
+        res, active_model = _call_openai_with_gemini_fallback(
+            lambda model_name: self._embed_batch(batch, model=model_name),
+            provider=self._provider,
+            initial_model=self._model,
+            fallback_models=GEMINI_EMBEDDING_FALLBACK_MODELS,
+            client=self._client,
+            kind="embedding",
+            max_retries=self._max_retries,
+        )
+        self._model = active_model
+        return res
 
     def embed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         out: list[list[float]] = []
         for i in range(0, len(texts), self._batch_size):
             batch = texts[i : i + self._batch_size]
-            res = _retry_openai_call(
-                lambda: self._embed_batch(batch),
-                provider=self._provider,
-                model=self._model,
-                max_retries=self._max_retries,
-            )
+            res = self._embed_batch_with_fallback(batch)
             for d in res.data:
                 vec = [float(v) for v in d.embedding]
                 out.append(_l2_normalize(vec) if self._provider == "gemini" else vec)

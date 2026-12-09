@@ -13,7 +13,7 @@ services:
       - key: ALPHA_LLM_PROVIDER
         value: gemini
       - key: ALPHA_LLM_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.8-flash
       - key: ALPHA_GEMINI_API_KEY
         sync: false
       - key: ALPHA_EMBEDDING_PROVIDER

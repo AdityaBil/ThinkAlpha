@@ -58,6 +58,8 @@ class InMemoryVectorStore:
         return len(chunks)
 
     def search(self, query: RetrievalQuery) -> list[ScoredChunk]:
+        if not self._chunks:
+            return []
         qvec = self.embedder.embed([query.text], is_query=True)[0]
         scored: list[ScoredChunk] = []
         for chunk in self._chunks.values():
