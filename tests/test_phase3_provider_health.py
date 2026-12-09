@@ -423,3 +423,94 @@ def test_vector_store_search_empty_skips_embedder():
 
     store = InMemoryVectorStore(_ExplodingEmbedder())
     assert store.search(RetrievalQuery(text="AAPL revenue")) == []
+
+
+def test_openai_retry_respects_retry_in_hint(monkeypatch):
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    from alpha.llm import _retry_openai_call
+
+    class _RateLimitError(Exception):
+        pass
+
+    class _OtherError(Exception):
+        pass
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            RateLimitError=_RateLimitError,
+            APIConnectionError=_OtherError,
+            InternalServerError=_OtherError,
+            APITimeoutError=_OtherError,
+        ),
+    )
+
+    calls = 0
+
+    def _flaky():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _RateLimitError("Error code: 429 ... Please retry in 6.5s.")
+        return "ok"
+
+    assert _retry_openai_call(_flaky, provider="gemini", model="gemini-embedding-001", max_retries=2) == "ok"
+    assert sleeps == [pytest.approx(7.0)]
+
+
+def test_relation_extractor_ranks_and_stops_on_transient_error():
+    from datetime import UTC, datetime
+
+    from alpha.knowledge.extraction import RelationExtractor
+    from alpha.llm import LLMResponse
+    from alpha.schemas import Chunk, ChunkMeta, DocType, SourceType
+
+    def _chunk(pos: int, text: str) -> Chunk:
+        return Chunk(
+            meta=ChunkMeta(
+                chunk_id=f"c_{pos}",
+                doc_id="d1",
+                ticker="AAPL",
+                source_type=SourceType.SEC_FILING,
+                doc_type=DocType.TEN_K,
+                as_of=datetime(2024, 5, 1, tzinfo=UTC),
+                section="Item 7",
+                position=pos,
+            ),
+            text=text,
+        )
+
+    low_sig = _chunk(0, "Our main supplier operates normally.")
+    high_sig = _chunk(1, "Acquisition of supplier Beats and merger with competitor expanded subsidiary partnership.")
+
+    seen_prompts: list[str] = []
+
+    class _FakeLLM:
+        def complete(self, prompt: str, **kwargs) -> LLMResponse:
+            seen_prompts.append(prompt)
+            if len(seen_prompts) == 1:
+                return LLMResponse(
+                    text='[{"source": {"name": "Apple", "label": "Company"}, "relation": "acquired", "target": {"name": "Beats", "label": "Company"}, "confidence": 0.9}]'
+                )
+            raise RuntimeError("429 quota exceeded")
+
+    res = RelationExtractor(_FakeLLM()).extract_many([low_sig, high_sig], company="Apple", max_calls=5)
+    assert "Beats" in seen_prompts[0]
+    assert len(res.edges) == 1
+    assert res.edges[0].relation == "acquired"
+
+    class AuthenticationError(Exception):
+        pass
+
+    class _AuthFailLLM:
+        def complete(self, prompt: str, **kwargs) -> LLMResponse:
+            raise AuthenticationError("bad api key")
+
+    with pytest.raises(AuthenticationError):
+        RelationExtractor(_AuthFailLLM()).extract_many([high_sig], company="Apple", max_calls=5)

@@ -9,9 +9,11 @@ joins.
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 
-from alpha.llm import LLM, get_llm
+from alpha.llm import LLM, ProviderUnavailableError, get_llm
 from alpha.schemas import (
     Chunk,
     ExtractionResult,
@@ -19,7 +21,9 @@ from alpha.schemas import (
     GraphNode,
     NodeLabel,
 )
-from alpha.utils import stable_id
+from alpha.utils import get_logger, log_event, stable_id
+
+logger = get_logger("extraction")
 
 RELATION_VOCAB = [
     "executive_of", "board_member_of", "subsidiary_of", "parent_of",
@@ -113,18 +117,46 @@ class RelationExtractor:
         return ExtractionResult(nodes=list(nodes.values()), edges=edges)
 
     def extract_many(
-        self, chunks: list[Chunk], company: str | None = None, max_calls: int = 200
+        self,
+        chunks: list[Chunk],
+        company: str | None = None,
+        max_calls: int = 15,
+        max_seconds: float | None = 35.0,
     ) -> ExtractionResult:
+        candidates = [c for c in chunks if is_extraction_worthy(c)]
+        candidates.sort(
+            key=lambda c: (-len(_SIGNAL_TERMS.findall(c.text)), c.meta.position),
+        )
+        selected = candidates[:max_calls]
         nodes: dict[str, GraphNode] = {}
         edges: list[GraphEdge] = []
-        calls = 0
-        for chunk in chunks:
-            if calls >= max_calls:
+        deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
+        for idx, chunk in enumerate(selected):
+            if deadline is not None and idx > 0 and time.monotonic() >= deadline:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "graph_extraction_budget_reached",
+                    completed_calls=idx,
+                    skipped=len(selected) - idx,
+                )
                 break
-            if not is_extraction_worthy(chunk):
-                continue
-            calls += 1
-            result = self.extract(chunk, company)
+            try:
+                result = self.extract(chunk, company)
+            except ProviderUnavailableError:
+                raise
+            except Exception as exc:
+                if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+                    raise
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "graph_extraction_stopped",
+                    chunk_id=chunk.meta.chunk_id,
+                    completed_calls=idx,
+                    error=str(exc),
+                )
+                break
             for n in result.nodes:
                 nodes[n.node_id] = n
             edges.extend(result.edges)

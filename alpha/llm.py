@@ -233,6 +233,28 @@ def _to_openai_tool(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "function", "function": fn}
 
 
+_RETRY_IN_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)s", re.IGNORECASE)
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(0.0, float(raw))
+            except (TypeError, ValueError):
+                pass
+    match = _RETRY_IN_RE.search(str(exc))
+    if match:
+        try:
+            return max(0.0, float(match.group(1)))
+        except ValueError:
+            pass
+    return None
+
+
 def _retry_openai_call(
     fn: Callable[[], _T],
     *,
@@ -265,6 +287,11 @@ def _retry_openai_call(
                     error=str(exc),
                 )
                 raise
+            hinted_wait = _extract_retry_after_seconds(exc)
+            wait_seconds = min(
+                max(backoff, (hinted_wait + 0.5) if hinted_wait is not None else 0.0),
+                65.0,
+            )
             log_event(
                 logger,
                 logging.WARNING,
@@ -272,10 +299,10 @@ def _retry_openai_call(
                 provider=provider,
                 attempt=retries,
                 max_retries=max_retries,
-                backoff_seconds=backoff,
+                backoff_seconds=round(wait_seconds, 2),
                 error=str(exc),
             )
-            time.sleep(backoff)
+            time.sleep(wait_seconds)
             backoff *= 2.0
 
 
