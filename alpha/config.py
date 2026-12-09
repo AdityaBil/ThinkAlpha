@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 4096
     llm_temperature: float = 0.0
     llm_max_retries: int = 3
-    llm_timeout_seconds: float = 60.0
+    llm_timeout_seconds: float = 30.0
     llm_base_url: str | None = None
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
@@ -71,8 +71,8 @@ class Settings(BaseSettings):
     w_graph: float = 0.15
 
     # --- agent ---
-    agent_max_steps: int = 12
-    agent_max_subqueries: int = 5
+    agent_max_steps: int = 4
+    agent_max_subqueries: int = 3
     agent_token_budget: int = 50000
 
     # --- analysis ---

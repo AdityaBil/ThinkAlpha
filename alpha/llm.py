@@ -178,7 +178,9 @@ def _build_openai_client(
 ) -> Any:
     from openai import OpenAI
 
-    client_kwargs: dict[str, Any] = {"api_key": api_key}
+    # Retries are handled explicitly in `_retry_openai_call` so we do not stack
+    # OpenAI SDK's built-in retries on top of our own RateLimit/Timeout loops.
+    client_kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
     if base_url and base_url.strip():
         client_kwargs["base_url"] = base_url.strip()
     if timeout is not None:
@@ -294,6 +296,11 @@ def _extract_retry_after_seconds(exc: Exception) -> float | None:
     return None
 
 
+def _is_zero_quota_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "limit: 0" in msg and ("quota" in msg or "429" in msg or type(exc).__name__ == "RateLimitError")
+
+
 def _retry_openai_call(
     fn: Callable[[], _T],
     *,
@@ -301,11 +308,13 @@ def _retry_openai_call(
     model: str,
     max_retries: int,
     abort_if_retry_after_gt: float | None = None,
+    max_total_wait: float | None = None,
 ) -> _T:
     import openai
 
     retries = 0
     backoff = 1.0
+    slept = 0.0
     while True:
         try:
             return fn()
@@ -315,6 +324,16 @@ def _retry_openai_call(
             openai.InternalServerError,
             openai.APITimeoutError,
         ) as exc:
+            if _is_zero_quota_error(exc):
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "llm_retry_skipped_zero_quota",
+                    provider=provider,
+                    model=model,
+                    error=str(exc),
+                )
+                raise
             hinted_wait = _extract_retry_after_seconds(exc)
             if (
                 abort_if_retry_after_gt is not None
@@ -347,6 +366,18 @@ def _retry_openai_call(
                 max(backoff, (hinted_wait + 0.5) if hinted_wait is not None else 0.0),
                 65.0,
             )
+            if max_total_wait is not None and slept + wait_seconds > max_total_wait:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "llm_retry_budget_exceeded",
+                    provider=provider,
+                    model=model,
+                    slept_seconds=round(slept, 2),
+                    next_wait_seconds=round(wait_seconds, 2),
+                    error=str(exc),
+                )
+                raise
             log_event(
                 logger,
                 logging.WARNING,
@@ -358,6 +389,7 @@ def _retry_openai_call(
                 error=str(exc),
             )
             time.sleep(wait_seconds)
+            slept += wait_seconds
             backoff *= 2.0
 
 
@@ -442,8 +474,10 @@ def _call_openai_with_gemini_fallback(
     kind: str,
     max_retries: int,
     abort_if_retry_after_gt: float | None = None,
+    max_total_wait: float | None = None,
+    max_fallback_attempts: int = 5,
 ) -> tuple[_T, str]:
-    """Invoke OpenAI-compatible call, falling back across active Gemini models on 404."""
+    """Invoke OpenAI-compatible call, falling back across active Gemini models on 404/limit-0."""
     import openai
 
     def _invoke(model_name: str) -> _T:
@@ -453,12 +487,16 @@ def _call_openai_with_gemini_fallback(
             model=model_name,
             max_retries=max_retries,
             abort_if_retry_after_gt=abort_if_retry_after_gt,
+            max_total_wait=max_total_wait,
         )
+
+    def _should_fallback(exc: Exception) -> bool:
+        return provider == "gemini" and (_is_not_found_error(exc, openai) or _is_zero_quota_error(exc))
 
     try:
         return _invoke(initial_model), initial_model
     except Exception as exc:
-        if provider != "gemini" or not _is_not_found_error(exc, openai):
+        if not _should_fallback(exc):
             raise
         last_exc: Exception = exc
 
@@ -476,12 +514,12 @@ def _call_openai_with_gemini_fallback(
         if m not in tried and m not in candidates:
             candidates.append(m)
 
-    for candidate in candidates:
+    for candidate in candidates[:max_fallback_attempts]:
         tried.add(candidate)
         try:
             result = _invoke(candidate)
         except Exception as fallback_exc:
-            if not _is_not_found_error(fallback_exc, openai):
+            if not _should_fallback(fallback_exc):
                 raise
             last_exc = fallback_exc
             continue
@@ -501,7 +539,7 @@ def _call_openai_with_gemini_fallback(
 class OpenAILLM:
     def __init__(self, settings: Settings) -> None:
         self._s = settings
-        timeout = getattr(settings, "llm_timeout_seconds", 60.0)
+        timeout = getattr(settings, "llm_timeout_seconds", 30.0)
         provider, api_key, base_url, model = _resolve_openai_llm_params(settings)
         self._provider = provider
         self._model = model
@@ -543,6 +581,7 @@ class OpenAILLM:
             client=self._client,
             kind="llm",
             max_retries=self._max_retries,
+            max_total_wait=35.0 if self._provider == "gemini" else None,
         )
         self._model = active_model
         choice = resp.choices[0].message

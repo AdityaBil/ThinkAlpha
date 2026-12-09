@@ -241,12 +241,15 @@ async function runResearch(ticker, cutoff, question) {
 }
 
 async function pollResearch(jobId) {
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  for (let attempt = 0; attempt < 165; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 900));
     const response = await apiFetch(`/research/${jobId}`);
     if (!response.ok) throw new Error(await extractErrorMessage(response, 'Research failed'));
     const data = await response.json();
-    if (data.status === 'running') setTracker('Researching', 'Retrieving documents and comparing evidence…');
+    if (data.status === 'running') {
+      const elapsed = Math.round(((attempt + 1) * 900) / 1000);
+      setTracker('Researching', `Retrieving documents and comparing evidence… (${elapsed}s)`);
+    }
     if (data.status === 'error') throw new Error(data.error || 'Research failed');
     if (data.report_markdown) {
       appState.currentResearch = data;

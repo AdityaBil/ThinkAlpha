@@ -14,6 +14,10 @@ services:
         value: gemini
       - key: ALPHA_LLM_MODEL
         value: gemini-3.8-flash
+      - key: ALPHA_AGENT_MAX_STEPS
+        value: "4"
+      - key: ALPHA_AGENT_MAX_SUBQUERIES
+        value: "3"
       - key: ALPHA_GEMINI_API_KEY
         sync: false
       - key: ALPHA_EMBEDDING_PROVIDER

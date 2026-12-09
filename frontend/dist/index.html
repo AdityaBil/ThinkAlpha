@@ -6,8 +6,8 @@
     <meta name="theme-color" content="#f6f7f4" />
     <meta name="description" content="Point-in-time financial research with evidence attached." />
     <title>ThinkAlpha — Research workspace</title>
-    <script type="module" crossorigin src="/assets/index-D2dewEMk.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-_f-qLaSw.css">
+    <script type="module" crossorigin src="/assets/index-Dq4Zs_Ua.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-t21-g7hF.css">
   </head>
   <body>
     <div class="app-shell">
@@ -46,7 +46,7 @@
           <aside class="query-panel">
             <div class="panel-heading"><span class="step-number">01</span><div><h2>Ask a question</h2><p>Start with a company and a testable idea.</p></div></div>
             <form id="research-form" class="research-form">
-              <label class="field"><span>Company ticker</span><input id="research-ticker" name="ticker" type="text" placeholder="AAPL" value="AAPL" maxlength="10" required /></label>
+              <label class="field"><span>Company ticker</span><input id="research-ticker" name="ticker" type="text" placeholder="AAPL" value="AAPL" maxlength="16" required /></label>
               <label class="field"><span>Information available by</span><input id="research-cutoff" name="cutoff" type="date" value="2024-08-01" required /></label>
               <label class="field"><span>Your question</span><textarea id="research-question" name="question" rows="5" required>Is services gross margin expansion sustainable amidst supply chain risk disclosures?</textarea></label>
               <button class="button button-primary button-wide" id="btn-start-research" type="submit">Run research <span>→</span></button>
@@ -71,7 +71,7 @@
         </section>
       </main>
 
-      <dialog id="ingest-dialog" class="ingest-dialog"><form method="dialog" class="dialog-card" id="ingest-form"><button class="dialog-close" id="btn-close-ingest" type="button" aria-label="Close">×</button><p class="eyebrow">Bring in primary documents</p><h2>Add SEC filings</h2><p class="dialog-copy">Fetch 10-K and 10-Q filings for a company before running research.</p><label class="field"><span>CIK</span><input id="ingest-cik" value="0000320193" required /></label><label class="field"><span>Ticker</span><input id="ingest-ticker" value="AAPL" required /></label><label class="field"><span>Number of filings</span><input id="ingest-limit" type="number" min="1" max="40" value="4" required /></label><label class="check-field"><input id="ingest-graph" type="checkbox" checked /> Build relationship graph</label><div class="dialog-actions"><button class="button button-quiet" id="btn-cancel-ingest" type="button">Cancel</button><button class="button button-dark" id="btn-submit-ingest" type="submit">Fetch filings</button></div><div id="ingest-result-banner" class="dialog-result" hidden></div></form></dialog>
+      <dialog id="ingest-dialog" class="ingest-dialog"><form method="dialog" class="dialog-card" id="ingest-form"><button class="dialog-close" id="btn-close-ingest" type="button" aria-label="Close">×</button><p class="eyebrow">Bring in primary documents</p><h2>Add company filings</h2><p class="dialog-copy">Fetch SEC filings (US) or exchange/disclosure records for a ticker before running research.</p><label class="field"><span>CIK (optional for known tickers)</span><input id="ingest-cik" value="0000320193" placeholder="Auto-resolved for AAPL, MSFT, SBIN, etc." /></label><label class="field"><span>Ticker</span><input id="ingest-ticker" value="AAPL" placeholder="AAPL, MSFT, SBIN" required /></label><label class="field"><span>Number of filings</span><input id="ingest-limit" type="number" min="1" max="40" value="2" required /></label><label class="check-field"><input id="ingest-graph" type="checkbox" checked /> Build relationship graph</label><div class="dialog-actions"><button class="button button-quiet" id="btn-cancel-ingest" type="button">Cancel</button><button class="button button-dark" id="btn-submit-ingest" type="submit">Fetch filings</button></div><div id="ingest-result-banner" class="dialog-result" hidden></div></form></dialog>
     </div>
   </body>
 </html>

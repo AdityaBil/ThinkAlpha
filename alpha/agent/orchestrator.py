@@ -122,6 +122,7 @@ class ResearchAgent:
 
     def _reason(self, state: AgentState) -> None:
         call_history: list[tuple[str, str]] = []
+        empty_search_calls = 0
         token_budget = getattr(self.settings, "agent_token_budget", 50000)
 
         for _ in range(self.settings.agent_max_steps):
@@ -215,6 +216,17 @@ class ResearchAgent:
 
             # a search tool that returned passages must feed back into evidence
             if name == "search_documents" and isinstance(output, list):
+                if not output:
+                    empty_search_calls += 1
+                    if empty_search_calls >= 2:
+                        state.trail.add(
+                            AgentStep(
+                                index=self._next(state),
+                                kind="plan",
+                                thought="No additional matching documents found; proceeding to synthesis.",
+                            )
+                        )
+                        return
                 ids = [row.get("chunk_id") for row in output if isinstance(row, dict)]
                 for chunk in self.retriever.vector_store.get([i for i in ids if i]):
                     if chunk.meta.as_of <= state.as_of:

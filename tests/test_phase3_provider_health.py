@@ -618,3 +618,119 @@ def test_vector_store_prioritizes_sections_and_degrades_on_quota():
     assert chunks[16].embedding == [1.0, 0.0]
     assert chunks[17].embedding == [1.0, 0.0]
     assert store.search(RetrievalQuery(text="services margin")) == []
+
+
+def test_gemini_zero_quota_fallback_max_retries_zero_and_empty_search_exit(monkeypatch):
+    import sys
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from alpha.agent.orchestrator import ResearchAgent
+    from alpha.agent.tools import Tool, ToolBox
+    from alpha.llm import LLMResponse, _retry_openai_call
+    from alpha.utils import to_utc
+
+    class RateLimitError(Exception):
+        pass
+
+    class _OtherError(Exception):
+        pass
+
+    captured_client: dict = {}
+    attempts: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            captured_client.update(kwargs)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat))
+            self.models = SimpleNamespace(
+                list=lambda: SimpleNamespace(
+                    data=[SimpleNamespace(id="models/gemini-3.8-flash"), SimpleNamespace(id="models/gemini-3.5-flash-lite")]
+                )
+            )
+
+        def _create_chat(self, **kwargs):
+            m = kwargs["model"]
+            attempts.append(m)
+            if m in ("gemini-2.5-flash", "gemini-3.8-flash"):
+                raise RateLimitError("Error code: 429 - Quota exceeded, limit: 0")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok-lite", tool_calls=[]))],
+                usage=SimpleNamespace(total_tokens=12),
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            OpenAI=_FakeOpenAI,
+            NotFoundError=_OtherError,
+            RateLimitError=RateLimitError,
+            APIConnectionError=_OtherError,
+            InternalServerError=_OtherError,
+            APITimeoutError=_OtherError,
+        ),
+    )
+
+    s = Settings(llm_provider="gemini", llm_model="gemini-2.5-flash", gemini_api_key="gm-key")
+    llm = get_llm(s)
+    assert captured_client["max_retries"] == 0
+    assert llm.complete("hi").text == "ok-lite"
+    assert attempts == ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert sleeps == []
+
+    # max_total_wait bounds cumulative retry wait time
+    sleeps.clear()
+    calls = 0
+
+    def _always_rl():
+        nonlocal calls
+        calls += 1
+        raise RateLimitError("Error code: 429. Please retry in 20s.")
+
+    with pytest.raises(RateLimitError):
+        _retry_openai_call(
+            _always_rl,
+            provider="gemini",
+            model="gemini-3.5-flash-lite",
+            max_retries=3,
+            max_total_wait=25.0,
+        )
+    assert sleeps == [pytest.approx(20.5)]
+    assert calls == 2
+
+    # ResearchAgent halts after 2 empty search_documents calls
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = MagicMock(chunks=[], latency_ms=1.0, graph_context=[])
+    search_tool = Tool(
+        name="search_documents",
+        description="search",
+        parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        fn=lambda query: [],
+    )
+
+    class _SearchingLLM:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def complete(self, prompt, *, system=None, tools=None, max_tokens=None):
+            self.n += 1
+            if self.n == 1:
+                return LLMResponse(text='["subq1"]', tokens=10)
+            return LLMResponse(
+                text='{"reasoning": "try search", "needs_tool": true, "confidence": 0.2}',
+                tool_calls=[{"name": "search_documents", "input": {"query": f"q{self.n}"}, "id": f"c{self.n}"}],
+                tokens=20,
+            )
+
+    agent = ResearchAgent(
+        retriever=mock_retriever,
+        toolbox=ToolBox([search_tool]),
+        llm=_SearchingLLM(),
+        settings=Settings(agent_max_steps=8, agent_max_subqueries=1),
+    )
+    state = agent.run("Test", "AAPL", to_utc("2024-08-01T00:00:00Z"))
+    assert any("No additional matching documents" in (st.thought or "") for st in state.trail.steps)
