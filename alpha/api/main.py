@@ -14,15 +14,28 @@ import time
 from bisect import bisect_right
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 from typing import Literal, cast
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from alpha.config import ROOT, Settings, get_settings
+from alpha.ingestion.international import (
+    ASXAnnouncementAdapter,
+    HKEXAnnouncementAdapter,
+    InvestegateRNSAdapter,
+    NSECorporateAdapter,
+    PublicDisclosureNewsAdapter,
+    SECFilingAdapter,
+    TMXDisclosureAdapter,
+    fetch_documents_for_asset,
+)
+from alpha.ingestion.sec import SECClient
 from alpha.llm import ProviderUnavailableError, check_provider_status
 from alpha.pipeline import AlphaPipeline
 from alpha.schemas import (
@@ -41,6 +54,7 @@ from alpha.schemas import (
 from alpha.storage.repository import JobRepository, SignalRepository, check_db_connection
 from alpha.utils import get_logger, log_event, to_utc, utcnow
 from alpha.validation.backtest import Backtester
+from alpha.validation.universe import UniverseAsset, UniverseManifest, load_universe
 
 logger = get_logger("api")
 
@@ -156,8 +170,12 @@ def require_api_key(
 
 
 class IngestSECRequest(BaseModel):
-    cik: str = Field(min_length=1, max_length=10, description="SEC Central Index Key (1-10 digits)")
-    ticker: str | None = Field(default=None, max_length=10)
+    cik: str = Field(
+        default="",
+        max_length=10,
+        description="SEC Central Index Key (1-10 digits, optional when ticker can be resolved)",
+    )
+    ticker: str | None = Field(default=None, max_length=16)
     forms: list[str] = Field(default_factory=lambda: ["10-K", "10-Q"])
     limit: int = Field(default=4, ge=1, le=40)
     build_graph: bool = True
@@ -165,7 +183,10 @@ class IngestSECRequest(BaseModel):
     @field_validator("cik")
     @classmethod
     def _validate_cik(cls, v: str) -> str:
-        s = v.strip().lstrip("0")
+        raw = v.strip()
+        if not raw:
+            return ""
+        s = raw.lstrip("0")
         if not s.isdigit() and s != "":
             raise ValueError("CIK must contain numeric digits")
         return s.zfill(10)
@@ -182,6 +203,12 @@ class IngestSECRequest(BaseModel):
             raise ValueError(f"Invalid ticker format: {s}")
         return s
 
+    @model_validator(mode="after")
+    def _validate_cik_or_ticker(self) -> IngestSECRequest:
+        if not self.cik and not self.ticker:
+            raise ValueError("Provide either a numeric CIK or a ticker symbol")
+        return self
+
 
 class ResearchRequest(BaseModel):
     question: str = Field(
@@ -189,7 +216,7 @@ class ResearchRequest(BaseModel):
         max_length=2000,
         description="Non-empty research question to analyze",
     )
-    ticker: str | None = Field(default=None, max_length=10)
+    ticker: str | None = Field(default=None, max_length=16)
     as_of: OptionalUTCDateTime = Field(
         default=None,
         description="Point-in-time cutoff. Documents after this are invisible.",
@@ -301,6 +328,117 @@ TICKER_CIK_MAP: dict[str, str] = {
     "SPY": "884394",
 }
 
+_SEC_TICKER_CIK_CACHE: dict[str, str] = {}
+
+
+@lru_cache(maxsize=1)
+def _load_universe_manifest() -> UniverseManifest | None:
+    settings = get_settings()
+    for candidate in (Path(settings.universe_path), ROOT / "data" / "universe.json"):
+        if candidate.is_file():
+            try:
+                return load_universe(candidate)
+            except Exception as exc:
+                logger.warning("Failed to load universe manifest %s: %s", candidate, exc)
+    return None
+
+
+def _find_universe_asset(ticker: str | None) -> UniverseAsset | None:
+    if not ticker:
+        return None
+    sym = ticker.strip().upper()
+    manifest = _load_universe_manifest()
+    if manifest is None:
+        return None
+    direct = manifest.by_ticker(sym)
+    if direct is not None:
+        return direct
+    for asset in manifest.assets:
+        if asset.local_code and asset.local_code.upper() == sym:
+            return asset
+        if asset.sec_ticker and asset.sec_ticker.upper() == sym:
+            return asset
+    return None
+
+
+def _lookup_sec_cik_by_ticker(ticker: str, settings: Settings) -> str | None:
+    sym = ticker.strip().upper()
+    if not sym:
+        return None
+    if sym in TICKER_CIK_MAP:
+        return TICKER_CIK_MAP[sym].zfill(10)
+    asset = _find_universe_asset(sym)
+    if asset is not None and asset.sec_cik:
+        return asset.sec_cik.strip().zfill(10)
+    if sym in _SEC_TICKER_CIK_CACHE:
+        return _SEC_TICKER_CIK_CACHE[sym]
+    try:
+        with SECClient(settings) as client:
+            payload = client._get("https://www.sec.gov/files/company_tickers.json").json()
+        if isinstance(payload, dict):
+            for entry in payload.values():
+                if not isinstance(entry, dict):
+                    continue
+                t = str(entry.get("ticker") or "").strip().upper()
+                cik_val = entry.get("cik_str")
+                if t and cik_val is not None and str(cik_val).isdigit():
+                    _SEC_TICKER_CIK_CACHE[t] = str(cik_val).zfill(10)
+    except Exception as exc:
+        logger.warning("SEC ticker lookup failed for %s: %s", sym, exc)
+    return _SEC_TICKER_CIK_CACHE.get(sym)
+
+
+def _ingest_international_asset(
+    asset: UniverseAsset,
+    *,
+    requested_ticker: str | None,
+    limit: int,
+    build_graph: bool,
+    settings: Settings,
+) -> tuple[int, int, int, list[str]]:
+    nse = NSECorporateAdapter(timeout=6.0) if asset.market == "India" else None
+    uk = InvestegateRNSAdapter(timeout=8.0) if asset.market == "UK" else None
+    asx = ASXAnnouncementAdapter(timeout=8.0) if asset.market == "Australia" else None
+    hkex = HKEXAnnouncementAdapter(timeout=8.0) if asset.market == "Hong Kong" else None
+    tmx = TMXDisclosureAdapter(timeout=8.0) if asset.market == "Canada" else None
+    sec = SECFilingAdapter(settings) if asset.sec_cik else None
+    rss = PublicDisclosureNewsAdapter(timeout=8.0)
+    try:
+        end_date = utcnow().date()
+        start_date = end_date - timedelta(days=180)
+        docs, sources = fetch_documents_for_asset(
+            asset,
+            start_date=start_date,
+            end_date=end_date,
+            settings=settings,
+            sec_adapter=sec,
+            nse_adapter=nse,
+            uk_adapter=uk,
+            asx_adapter=asx,
+            hkex_adapter=hkex,
+            tmx_adapter=tmx,
+            rss_adapter=rss,
+            max_docs_per_asset=max(limit * 4, 8),
+        )
+    finally:
+        for adapter in (nse, uk, asx, hkex, tmx, rss):
+            if adapter is not None:
+                adapter.close()
+
+    if not docs:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No public disclosures or filings were found for {requested_ticker or asset.ticker} "
+                f"({asset.name or asset.market})."
+            ),
+        )
+    if requested_ticker:
+        for d in docs:
+            d.meta = d.meta.model_copy(update={"ticker": requested_ticker})
+    stats = pipeline.index(docs, build_graph=build_graph)
+    return stats.chunks_indexed, stats.nodes, stats.edges, sources
+
 
 @app.post("/ingest/sec", dependencies=[Depends(require_api_key)])
 def ingest_sec(req: IngestSECRequest) -> dict:
@@ -310,25 +448,68 @@ def ingest_sec(req: IngestSECRequest) -> dict:
     if req.build_graph and provider_err:
         raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {provider_err}")
 
-    cik = req.cik.strip()
-    ticker = (req.ticker or "").strip().upper()
-    if ticker in TICKER_CIK_MAP and (not cik or cik in ("0000320193", "320193")):
-        cik = TICKER_CIK_MAP[ticker]
+    raw_cik = req.cik.strip()
+    ticker = (req.ticker or "").strip().upper() or None
+    has_explicit_cik = bool(raw_cik) and not (
+        raw_cik in ("0000320193", "320193") and ticker not in (None, "AAPL")
+    )
+
+    asset = _find_universe_asset(ticker) if ticker else None
+
     try:
+        if not has_explicit_cik and asset is not None and asset.market != "US":
+            chunks_idx, nodes_cnt, edges_cnt, sources = _ingest_international_asset(
+                asset,
+                requested_ticker=ticker,
+                limit=req.limit,
+                build_graph=req.build_graph,
+                settings=settings,
+            )
+            return {
+                "chunks_indexed": chunks_idx,
+                "graph_nodes": nodes_cnt,
+                "graph_edges": edges_cnt,
+                "source": ", ".join(sources) if sources else asset.market,
+                "ticker": ticker or asset.ticker,
+            }
+
+        cik = raw_cik if has_explicit_cik else ""
+        if not cik and ticker:
+            cik = _lookup_sec_cik_by_ticker(ticker, settings) or ""
+        if not cik:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"No SEC CIK or supported market asset found for ticker '{ticker}'. "
+                    "Enter a 10-digit SEC CIK or try a supported US or international ticker (e.g. AAPL, MSFT, SBIN)."
+                ),
+            )
+
         stats = pipeline.ingest_sec(
             cik=cik,
-            ticker=ticker or None,
+            ticker=ticker,
             forms=tuple(req.forms),
             limit=req.limit,
             build_graph=req.build_graph,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
-        log_event(logger, logging.ERROR, "ingest_sec_failed", cik=cik, ticker=ticker, error=str(exc))
-        raise HTTPException(status_code=502, detail=f"SEC ingestion failed: {exc}") from exc
+        log_event(
+            logger,
+            logging.ERROR,
+            "ingest_sec_failed",
+            cik=raw_cik or None,
+            ticker=ticker,
+            error=str(exc),
+        )
+        raise HTTPException(status_code=502, detail=f"Filing ingestion failed: {exc}") from exc
     return {
         "chunks_indexed": stats.chunks_indexed,
         "graph_nodes": stats.nodes,
         "graph_edges": stats.edges,
+        "source": "sec_edgar",
+        "ticker": ticker,
     }
 
 

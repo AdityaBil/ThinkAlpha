@@ -131,3 +131,72 @@ def test_signals_confidence_filter_zero_confidence():
     bt_resp = client.post("/backtest", json=[bad_signal])
     assert bt_resp.status_code == 422
     assert "Point-in-time validation failed" in bt_resp.text
+
+
+def test_ingest_routes_international_and_rejects_unknown_ticker(monkeypatch):
+    from datetime import UTC, datetime
+
+    import alpha.api.main as api_main
+    from alpha.knowledge.builder import IndexStats
+    from alpha.schemas import DocType, DocumentMeta, RawDocument, SourceType
+
+    # Empty CIK is valid when ticker is provided; neither still fails validation
+    req_sbin = IngestSECRequest(cik="", ticker="sbin")
+    assert req_sbin.cik == ""
+    assert req_sbin.ticker == "SBIN"
+    with pytest.raises(ValidationError):
+        IngestSECRequest(cik="", ticker=None)
+
+    assert api_main._find_universe_asset("SBIN").ticker == "SBIN.NS"
+
+    fake_doc = RawDocument(
+        meta=DocumentMeta(
+            doc_id="sbin_doc_1",
+            ticker="SBIN.NS",
+            company_name="State Bank of India",
+            source_type=SourceType.EXCHANGE_FILING,
+            doc_type=DocType.CORPORATE_ANNOUNCEMENT,
+            source="nse_india",
+            country="India",
+            exchange="NSE",
+            as_of=datetime(2025, 11, 1, tzinfo=UTC),
+        ),
+        text="State Bank of India reported healthy NIM expansion and lower slippages.",
+    )
+    monkeypatch.setattr(
+        api_main,
+        "fetch_documents_for_asset",
+        lambda asset, **kwargs: ([fake_doc], ["nse_india"]),
+    )
+    indexed_tickers: list[str | None] = []
+
+    def _fake_index(docs, build_graph=True):
+        indexed_tickers.extend(d.meta.ticker for d in docs)
+        return IndexStats(chunks_indexed=2, nodes=1, edges=1)
+
+    monkeypatch.setattr(api_main.pipeline, "index", _fake_index)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/ingest/sec",
+        json={"cik": "0000320193", "ticker": "SBIN", "limit": 2, "build_graph": False},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["chunks_indexed"] == 2
+    assert body["source"] == "nse_india"
+    assert indexed_tickers == ["SBIN"]
+
+    monkeypatch.setattr(api_main, "_lookup_sec_cik_by_ticker", lambda t, s: None)
+    unknown_resp = client.post(
+        "/ingest/sec",
+        json={"cik": "0000320193", "ticker": "NO_SUCH", "limit": 1, "build_graph": False},
+    )
+    # Invalid character '_' is rejected at validation; valid unknown returns 404
+    assert unknown_resp.status_code == 422
+    unknown_valid = client.post(
+        "/ingest/sec",
+        json={"cik": "0000320193", "ticker": "ZZZZZZ", "limit": 1, "build_graph": False},
+    )
+    assert unknown_valid.status_code == 404
+    assert "ZZZZZZ" in unknown_valid.json()["detail"]

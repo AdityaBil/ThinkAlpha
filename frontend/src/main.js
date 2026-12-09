@@ -92,24 +92,41 @@ function bindIngestion() {
     dialog?.close();
   };
 
+  const syncCikForTicker = (sym) => {
+    if (!ingestCik) return;
+    const t = (sym || '').trim().toUpperCase();
+    if (TICKER_CIK_MAP[t]) {
+      ingestCik.value = TICKER_CIK_MAP[t];
+      ingestCik.dataset.autoCik = 'true';
+    } else if (ingestCik.dataset.autoCik !== 'false' || !ingestCik.value.trim()) {
+      ingestCik.value = '';
+      ingestCik.dataset.autoCik = 'true';
+    }
+  };
+
+  if (ingestCik) {
+    ingestCik.dataset.autoCik = 'true';
+    ingestCik.addEventListener('input', () => {
+      ingestCik.dataset.autoCik = ingestCik.value.trim() ? 'false' : 'true';
+    });
+  }
+
   openBtn?.addEventListener('click', () => {
     const banner = document.getElementById('ingest-result-banner');
-    if (banner) banner.hidden = true;
+    if (banner) {
+      banner.hidden = true;
+      banner.classList.remove('error');
+    }
     const currentTicker = document.getElementById('research-ticker')?.value?.trim()?.toUpperCase();
     if (currentTicker && ingestTicker) {
       ingestTicker.value = currentTicker;
-      if (ingestCik && TICKER_CIK_MAP[currentTicker]) {
-        ingestCik.value = TICKER_CIK_MAP[currentTicker];
-      }
+      syncCikForTicker(currentTicker);
     }
     dialog?.showModal();
   });
 
   ingestTicker?.addEventListener('input', (e) => {
-    const t = e.target.value.trim().toUpperCase();
-    if (ingestCik && TICKER_CIK_MAP[t]) {
-      ingestCik.value = TICKER_CIK_MAP[t];
-    }
+    syncCikForTicker(e.target.value);
   });
 
   closeBtn?.addEventListener('click', (e) => {
@@ -156,7 +173,8 @@ function bindIngestion() {
         );
       }
       const data = await response.json();
-      banner.textContent = `Fetched ${data.chunks_indexed} chunks and ${data.graph_edges} relationships.`;
+      banner.textContent = `Fetched ${data.chunks_indexed} chunks and ${data.graph_edges} relationships${data.source ? ` (${data.source})` : ''}.`;
+      checkBackendStatus();
     } catch (err) {
       banner.classList.add('error');
       const fallback = 'Could not fetch filings. Check your SEC user agent and backend connection.';
