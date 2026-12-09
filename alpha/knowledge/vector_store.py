@@ -7,13 +7,69 @@ return next quarter's 10-K when you are backtesting last quarter.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Protocol, runtime_checkable
 
 from alpha.config import Settings, get_settings
 from alpha.llm import Embedder, get_embedder
 from alpha.schemas import Chunk, RetrievalQuery, ScoredChunk
-from alpha.utils import to_utc
+from alpha.utils import get_logger, log_event, to_utc
+
+logger = get_logger("knowledge.vector_store")
+
+
+def _section_priority(chunk: Chunk) -> tuple[int, int]:
+    sec = (chunk.meta.section or "").lower()
+    if "item 7" in sec or "md&a" in sec or "qa" in sec:
+        return (0, chunk.meta.position)
+    if "item 1a" in sec or "risk" in sec:
+        return (1, chunk.meta.position)
+    if "item 1" in sec or "prepared" in sec:
+        return (2, chunk.meta.position)
+    return (3, chunk.meta.position)
+
+
+def _is_quota_or_timeout_error(exc: Exception) -> bool:
+    if type(exc).__name__ in ("RateLimitError", "APITimeoutError", "TimeoutError"):
+        return True
+    msg = str(exc).lower()
+    return "error code: 429" in msg or "quota exceeded" in msg
+
+
+def _populate_chunk_embeddings(
+    chunks: list[Chunk],
+    embedder: Embedder,
+    batch_size: int = 16,
+) -> None:
+    pending = [c for c in chunks if c.embedding is None]
+    if not pending:
+        return
+    if len(pending) <= batch_size:
+        batches = [pending]
+    else:
+        ordered = sorted(pending, key=_section_priority)
+        batches = [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
+
+    embedded = 0
+    for batch in batches:
+        try:
+            vecs = embedder.embed([c.text for c in batch], is_query=False)
+        except Exception as exc:
+            if _is_quota_or_timeout_error(exc):
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "vector_embedding_quota_partial",
+                    embedded=embedded,
+                    total=len(pending),
+                    error=str(exc),
+                )
+                break
+            raise
+        for c, v in zip(batch, vecs):
+            c.embedding = v
+        embedded += len(batch)
 
 
 @runtime_checkable
@@ -48,22 +104,34 @@ class InMemoryVectorStore:
         self._chunks: dict[str, Chunk] = {}
 
     def upsert(self, chunks: list[Chunk]) -> int:
-        pending = [c for c in chunks if c.embedding is None]
-        if pending:
-            vecs = self.embedder.embed([c.text for c in pending])
-            for c, v in zip(pending, vecs):
-                c.embedding = v
+        _populate_chunk_embeddings(chunks, self.embedder)
         for c in chunks:
             self._chunks[c.meta.chunk_id] = c
         return len(chunks)
 
     def search(self, query: RetrievalQuery) -> list[ScoredChunk]:
-        if not self._chunks:
+        candidates = [
+            chunk
+            for chunk in self._chunks.values()
+            if _matches(chunk, query) and chunk.embedding is not None
+        ]
+        if not candidates:
             return []
-        qvec = self.embedder.embed([query.text], is_query=True)[0]
+        try:
+            qvec = self.embedder.embed([query.text], is_query=True)[0]
+        except Exception as exc:
+            if _is_quota_or_timeout_error(exc):
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "vector_search_quota_skipped",
+                    error=str(exc),
+                )
+                return []
+            raise
         scored: list[ScoredChunk] = []
-        for chunk in self._chunks.values():
-            if not _matches(chunk, query) or chunk.embedding is None:
+        for chunk in candidates:
+            if chunk.embedding is None:
                 continue
             sim = _cosine(qvec, chunk.embedding)
             scored.append(
@@ -94,11 +162,7 @@ class PgVectorStore:
     def upsert(self, chunks: list[Chunk]) -> int:
         from sqlalchemy import text as sql
 
-        pending = [c for c in chunks if c.embedding is None]
-        if pending:
-            vecs = self.embedder.embed([c.text for c in pending])
-            for c, v in zip(pending, vecs):
-                c.embedding = v
+        _populate_chunk_embeddings(chunks, self.embedder)
 
         doc_stmt = sql(
             """
@@ -215,7 +279,7 @@ class PgVectorStore:
             "position": c.meta.position,
             "body": c.text,
             "meta": json.dumps(c.meta.model_dump(mode="json")),
-            "embedding": str(c.embedding),
+            "embedding": str(c.embedding) if c.embedding is not None else None,
         }
 
     @staticmethod

@@ -98,9 +98,10 @@ class AlphaPipeline:
 
     def index(self, docs: list[RawDocument], build_graph: bool = True) -> IndexStats:
         chunks = self.preprocessor.run(docs)
-        self.retriever.bm25.add(chunks)
         company = next((d.meta.company_name for d in docs if d.meta.company_name), None)
-        return self.knowledge.build(chunks, company=company, build_graph=build_graph)
+        stats = self.knowledge.build(chunks, company=company, build_graph=build_graph)
+        self.retriever.bm25.add(chunks)
+        return stats
 
     def ingest_sec(
         self,
@@ -348,3 +349,4 @@ class AlphaPipeline:
         oos_report = self.backtest(test_signals)
         kept_test = [self.calibrator.apply(s) for s in filter_signals(test_signals, train_report)]
         return kept_test, oos_report
+

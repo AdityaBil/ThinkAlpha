@@ -514,3 +514,107 @@ def test_relation_extractor_ranks_and_stops_on_transient_error():
 
     with pytest.raises(AuthenticationError):
         RelationExtractor(_AuthFailLLM()).extract_many([high_sig], company="Apple", max_calls=5)
+
+
+def test_gemini_tool_schema_sanitization_and_long_wait_abort(monkeypatch):
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    from alpha.llm import _retry_openai_call, _to_openai_tool
+
+    tool = {
+        "name": "query_graph",
+        "description": "Search graph",
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "entity": {"type": "string"},
+                "hops": {"type": "integer", "default": 1, "maximum": 3},
+                "default": {"type": "boolean"},
+            },
+            "required": ["entity"],
+        },
+    }
+    cleaned = _to_openai_tool(tool, sanitize_gemini=True)
+    params = cleaned["function"]["parameters"]
+    assert "additionalProperties" not in params
+    assert params["properties"]["hops"] == {"type": "integer"}
+    assert params["properties"]["default"] == {"type": "boolean"}
+
+    class RateLimitError(Exception):
+        pass
+
+    class _OtherError(Exception):
+        pass
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            RateLimitError=RateLimitError,
+            APIConnectionError=_OtherError,
+            InternalServerError=_OtherError,
+            APITimeoutError=_OtherError,
+        ),
+    )
+
+    with pytest.raises(RateLimitError):
+        _retry_openai_call(
+            lambda: (_ for _ in ()).throw(RateLimitError("Error code: 429. Please retry in 45.8s.")),
+            provider="gemini",
+            model="gemini-embedding-001",
+            max_retries=2,
+            abort_if_retry_after_gt=10.0,
+        )
+    assert sleeps == []
+
+
+def test_vector_store_prioritizes_sections_and_degrades_on_quota():
+    from datetime import UTC, datetime
+
+    from alpha.knowledge.vector_store import InMemoryVectorStore
+    from alpha.schemas import Chunk, ChunkMeta, DocType, RetrievalQuery, SourceType
+
+    class RateLimitError(Exception):
+        pass
+
+    def _mk(pos: int, section: str) -> Chunk:
+        return Chunk(
+            meta=ChunkMeta(
+                chunk_id=f"c_{pos}",
+                doc_id="d1",
+                ticker="AAPL",
+                source_type=SourceType.SEC_FILING,
+                doc_type=DocType.TEN_K,
+                as_of=datetime(2024, 5, 1, tzinfo=UTC),
+                section=section,
+                position=pos,
+            ),
+            text=f"{section} body {pos}",
+        )
+
+    chunks = [_mk(i, "Item 15") for i in range(16)] + [_mk(16, "Item 7"), _mk(17, "Item 1A")]
+    embedded_calls: list[list[str]] = []
+
+    class _PartialQuotaEmbedder:
+        dim = 2
+
+        def embed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+            embedded_calls.append(texts)
+            if not is_query and len(embedded_calls) >= 2:
+                raise RateLimitError("Error code: 429 quota exceeded")
+            if is_query:
+                raise RateLimitError("Error code: 429 quota exceeded")
+            return [[1.0, 0.0] for _ in texts]
+
+    store = InMemoryVectorStore(_PartialQuotaEmbedder())
+    assert store.upsert(chunks) == 18
+    assert embedded_calls[0][0].startswith("Item 7 body")
+    assert embedded_calls[0][1].startswith("Item 1A body")
+    assert chunks[16].embedding == [1.0, 0.0]
+    assert chunks[17].embedding == [1.0, 0.0]
+    assert store.search(RetrievalQuery(text="services margin")) == []

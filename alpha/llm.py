@@ -219,17 +219,56 @@ def _resolve_openai_embedding_params(
     return "openai", settings.openai_api_key, base_url, settings.embedding_model, 128
 
 
-def _to_openai_tool(tool: dict[str, Any]) -> dict[str, Any]:
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "default",
+        "$schema",
+        "$id",
+        "patternProperties",
+        "minimum",
+        "maximum",
+    }
+)
+
+
+def _clean_gemini_schema(node: Any) -> Any:
+    if isinstance(node, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+                continue
+            if k == "properties" and isinstance(v, dict):
+                cleaned[k] = {
+                    prop_name: _clean_gemini_schema(prop_schema)
+                    for prop_name, prop_schema in v.items()
+                }
+            else:
+                cleaned[k] = _clean_gemini_schema(v)
+        return cleaned
+    if isinstance(node, list):
+        return [_clean_gemini_schema(item) for item in node]
+    return node
+
+
+def _to_openai_tool(tool: dict[str, Any], *, sanitize_gemini: bool = False) -> dict[str, Any]:
     if "function" in tool:
-        return tool
+        out = dict(tool)
+        if sanitize_gemini and isinstance(out.get("function"), dict):
+            fn_copy = dict(out["function"])
+            if "parameters" in fn_copy:
+                fn_copy["parameters"] = _clean_gemini_schema(fn_copy["parameters"])
+            out["function"] = fn_copy
+        return out
     fn: dict[str, Any] = {
         "name": tool["name"],
         "description": tool.get("description", ""),
     }
-    if "parameters" in tool:
-        fn["parameters"] = tool["parameters"]
-    elif "input_schema" in tool:
-        fn["parameters"] = tool["input_schema"]
+    raw_params = tool.get("parameters")
+    if raw_params is None:
+        raw_params = tool.get("input_schema")
+    if raw_params is not None:
+        fn["parameters"] = _clean_gemini_schema(raw_params) if sanitize_gemini else raw_params
     return {"type": "function", "function": fn}
 
 
@@ -261,6 +300,7 @@ def _retry_openai_call(
     provider: str,
     model: str,
     max_retries: int,
+    abort_if_retry_after_gt: float | None = None,
 ) -> _T:
     import openai
 
@@ -275,6 +315,22 @@ def _retry_openai_call(
             openai.InternalServerError,
             openai.APITimeoutError,
         ) as exc:
+            hinted_wait = _extract_retry_after_seconds(exc)
+            if (
+                abort_if_retry_after_gt is not None
+                and hinted_wait is not None
+                and hinted_wait > abort_if_retry_after_gt
+            ):
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "llm_retry_skipped_long_wait",
+                    provider=provider,
+                    model=model,
+                    retry_after_seconds=round(hinted_wait, 2),
+                    error=str(exc),
+                )
+                raise
             retries += 1
             if retries > max_retries:
                 log_event(
@@ -287,7 +343,6 @@ def _retry_openai_call(
                     error=str(exc),
                 )
                 raise
-            hinted_wait = _extract_retry_after_seconds(exc)
             wait_seconds = min(
                 max(backoff, (hinted_wait + 0.5) if hinted_wait is not None else 0.0),
                 65.0,
@@ -386,6 +441,7 @@ def _call_openai_with_gemini_fallback(
     client: Any,
     kind: str,
     max_retries: int,
+    abort_if_retry_after_gt: float | None = None,
 ) -> tuple[_T, str]:
     """Invoke OpenAI-compatible call, falling back across active Gemini models on 404."""
     import openai
@@ -396,6 +452,7 @@ def _call_openai_with_gemini_fallback(
             provider=provider,
             model=model_name,
             max_retries=max_retries,
+            abort_if_retry_after_gt=abort_if_retry_after_gt,
         )
 
     try:
@@ -469,7 +526,8 @@ class OpenAILLM:
             "temperature": self._s.llm_temperature,
         }
         if tools:
-            kwargs["tools"] = [_to_openai_tool(t) for t in tools]
+            sanitize = self._provider == "gemini"
+            kwargs["tools"] = [_to_openai_tool(t, sanitize_gemini=sanitize) for t in tools]
 
         def _call_chat(model_name: str) -> Any:
             req_kwargs = dict(kwargs)
@@ -693,7 +751,8 @@ class OpenAIEmbedder:
             )
         return self._client.embeddings.create(input=batch, model=target_model)
 
-    def _embed_batch_with_fallback(self, batch: list[str]) -> Any:
+    def _embed_batch_with_fallback(self, batch: list[str], *, is_query: bool = False) -> Any:
+        bulk_gemini = self._provider == "gemini" and not is_query
         res, active_model = _call_openai_with_gemini_fallback(
             lambda model_name: self._embed_batch(batch, model=model_name),
             provider=self._provider,
@@ -701,7 +760,8 @@ class OpenAIEmbedder:
             fallback_models=GEMINI_EMBEDDING_FALLBACK_MODELS,
             client=self._client,
             kind="embedding",
-            max_retries=self._max_retries,
+            max_retries=1 if bulk_gemini else self._max_retries,
+            abort_if_retry_after_gt=10.0 if bulk_gemini else None,
         )
         self._model = active_model
         return res
@@ -710,7 +770,7 @@ class OpenAIEmbedder:
         out: list[list[float]] = []
         for i in range(0, len(texts), self._batch_size):
             batch = texts[i : i + self._batch_size]
-            res = self._embed_batch_with_fallback(batch)
+            res = self._embed_batch_with_fallback(batch, is_query=is_query)
             for d in res.data:
                 vec = [float(v) for v in d.embedding]
                 out.append(_l2_normalize(vec) if self._provider == "gemini" else vec)
