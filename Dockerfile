@@ -25,7 +25,7 @@ COPY pyproject.toml README.md ./
 COPY alpha ./alpha
 COPY scripts ./scripts
 COPY migrations ./migrations
-COPY data/prices ./data/prices
+COPY data/universe.json ./data/universe.json
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 RUN pip install --upgrade pip \

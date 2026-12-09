@@ -13,12 +13,19 @@ import math
 import re
 import time
 import zlib
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Callable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from alpha.config import Settings, get_settings
 from alpha.utils import get_logger, log_event
 
 logger = get_logger("llm")
+
+_T = TypeVar("_T")
+
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_GEMINI_LLM_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 
 
 @runtime_checkable
@@ -151,16 +158,127 @@ class AnthropicLLM:
                 backoff *= 2.0
 
 
+def _build_openai_client(
+    api_key: str | None,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> Any:
+    from openai import OpenAI
+
+    client_kwargs: dict[str, Any] = {"api_key": api_key}
+    if base_url and base_url.strip():
+        client_kwargs["base_url"] = base_url.strip()
+    if timeout is not None:
+        client_kwargs["timeout"] = timeout
+    return OpenAI(**client_kwargs)
+
+
+def _resolve_openai_llm_params(settings: Settings) -> tuple[str, str | None, str | None, str]:
+    if settings.llm_provider == "gemini":
+        model = (
+            DEFAULT_GEMINI_LLM_MODEL
+            if not settings.llm_model or settings.llm_model == "claude-sonnet-4-5"
+            else settings.llm_model
+        )
+        base_url = getattr(settings, "llm_base_url", None) or GEMINI_OPENAI_BASE_URL
+        return "gemini", getattr(settings, "gemini_api_key", None), base_url, model
+    return "openai", settings.openai_api_key, getattr(settings, "llm_base_url", None), settings.llm_model
+
+
+def _resolve_openai_embedding_params(
+    settings: Settings,
+) -> tuple[str, str | None, str | None, str, int]:
+    if settings.embedding_provider == "gemini":
+        model = (
+            DEFAULT_GEMINI_EMBEDDING_MODEL
+            if not settings.embedding_model or settings.embedding_model == "voyage-finance-2"
+            else settings.embedding_model
+        )
+        base_url = (
+            getattr(settings, "embedding_base_url", None)
+            or getattr(settings, "llm_base_url", None)
+            or GEMINI_OPENAI_BASE_URL
+        )
+        return "gemini", getattr(settings, "gemini_api_key", None), base_url, model, 16
+    base_url = getattr(settings, "embedding_base_url", None) or getattr(
+        settings, "llm_base_url", None
+    )
+    return "openai", settings.openai_api_key, base_url, settings.embedding_model, 128
+
+
+def _to_openai_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    if "function" in tool:
+        return tool
+    fn: dict[str, Any] = {
+        "name": tool["name"],
+        "description": tool.get("description", ""),
+    }
+    if "parameters" in tool:
+        fn["parameters"] = tool["parameters"]
+    elif "input_schema" in tool:
+        fn["parameters"] = tool["input_schema"]
+    return {"type": "function", "function": fn}
+
+
+def _retry_openai_call(
+    fn: Callable[[], _T],
+    *,
+    provider: str,
+    model: str,
+    max_retries: int,
+) -> _T:
+    import openai
+
+    retries = 0
+    backoff = 1.0
+    while True:
+        try:
+            return fn()
+        except (
+            openai.RateLimitError,
+            openai.APIConnectionError,
+            openai.InternalServerError,
+            openai.APITimeoutError,
+        ) as exc:
+            retries += 1
+            if retries > max_retries:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "llm_completion_failed",
+                    provider=provider,
+                    model=model,
+                    retries=retries - 1,
+                    error=str(exc),
+                )
+                raise
+            log_event(
+                logger,
+                logging.WARNING,
+                "llm_retry",
+                provider=provider,
+                attempt=retries,
+                max_retries=max_retries,
+                backoff_seconds=backoff,
+                error=str(exc),
+            )
+            time.sleep(backoff)
+            backoff *= 2.0
+
+
+def _l2_normalize(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
+
+
 class OpenAILLM:
     def __init__(self, settings: Settings) -> None:
-        from openai import OpenAI
-
         self._s = settings
         timeout = getattr(settings, "llm_timeout_seconds", 60.0)
-        self._client = OpenAI(
-            api_key=settings.openai_api_key,
-            timeout=timeout,
-        )
+        provider, api_key, base_url, model = _resolve_openai_llm_params(settings)
+        self._provider = provider
+        self._model = model
+        self._client = _build_openai_client(api_key, base_url=base_url, timeout=timeout)
         self._max_retries = getattr(settings, "llm_max_retries", 3)
 
     def complete(
@@ -171,88 +289,55 @@ class OpenAILLM:
         tools: list[dict] | None = None,
         max_tokens: int | None = None,
     ) -> LLMResponse:
-        import openai
-
         messages = ([{"role": "system", "content": system}] if system else []) + [
             {"role": "user", "content": prompt}
         ]
         kwargs: dict[str, Any] = {
-            "model": self._s.llm_model,
+            "model": self._model,
             "messages": messages,
             "max_tokens": max_tokens or self._s.llm_max_tokens,
             "temperature": self._s.llm_temperature,
         }
         if tools:
-            formatted_tools = [
-                {"type": "function", "function": t} if "function" not in t else t
-                for t in tools
-            ]
-            kwargs["tools"] = formatted_tools
+            kwargs["tools"] = [_to_openai_tool(t) for t in tools]
 
-        retries = 0
-        backoff = 1.0
         t0 = time.perf_counter()
-
-        while True:
-            try:
-                resp = self._client.chat.completions.create(**kwargs)
-                choice = resp.choices[0].message
-                calls = []
-                if getattr(choice, "tool_calls", None):
-                    for tc in choice.tool_calls:
-                        call_args: dict[str, Any] = {}
-                        try:
-                            call_args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                        except Exception:
-                            pass
-                        calls.append({"name": tc.function.name, "input": call_args, "id": tc.id})
-                tokens = resp.usage.total_tokens if resp.usage else 0
-                latency_ms = (time.perf_counter() - t0) * 1000
-                log_event(
-                    logger,
-                    logging.INFO,
-                    "llm_completion",
-                    provider="openai",
-                    model=self._s.llm_model,
-                    tokens=tokens,
-                    latency_ms=round(latency_ms, 1),
-                    tool_calls_count=len(calls),
-                )
-                return LLMResponse(
-                    text=choice.content or "",
-                    tool_calls=calls,
-                    tokens=tokens,
-                )
-            except (
-                openai.RateLimitError,
-                openai.APIConnectionError,
-                openai.InternalServerError,
-                openai.APITimeoutError,
-            ) as exc:
-                retries += 1
-                if retries > self._max_retries:
-                    log_event(
-                        logger,
-                        logging.ERROR,
-                        "llm_completion_failed",
-                        provider="openai",
-                        model=self._s.llm_model,
-                        retries=retries - 1,
-                        error=str(exc),
-                    )
-                    raise
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    "llm_retry",
-                    provider="openai",
-                    attempt=retries,
-                    max_retries=self._max_retries,
-                    backoff_seconds=backoff,
-                    error=str(exc),
-                )
-                time.sleep(backoff)
-                backoff *= 2.0
+        resp = _retry_openai_call(
+            lambda: self._client.chat.completions.create(**kwargs),
+            provider=self._provider,
+            model=self._model,
+            max_retries=self._max_retries,
+        )
+        choice = resp.choices[0].message
+        calls = []
+        if getattr(choice, "tool_calls", None):
+            for tc in choice.tool_calls:
+                fn = getattr(tc, "function", None)
+                if fn is None:
+                    continue
+                call_args: dict[str, Any] = {}
+                try:
+                    call_args = json.loads(fn.arguments) if fn.arguments else {}
+                except Exception:
+                    pass
+                calls.append({"name": fn.name, "input": call_args, "id": tc.id})
+        tokens = resp.usage.total_tokens if resp.usage else 0
+        latency_ms = (time.perf_counter() - t0) * 1000
+        log_event(
+            logger,
+            logging.INFO,
+            "llm_completion",
+            provider=self._provider,
+            model=self._model,
+            tokens=tokens,
+            latency_ms=round(latency_ms, 1),
+            tool_calls_count=len(calls),
+        )
+        return LLMResponse(
+            text=choice.content or "",
+            tool_calls=calls,
+            tokens=tokens,
+        )
 
 
 class EchoLLM:
@@ -291,32 +376,44 @@ def check_provider_status(settings: Settings | None = None) -> dict[str, Any]:
     s = settings or get_settings()
 
     # LLM status
+    llm_model = s.llm_model
     if s.llm_provider == "echo":
         llm_status = "demo"
         llm_available = True
-    elif s.llm_provider == "anthropic":
-        llm_available = bool(s.anthropic_api_key and s.anthropic_api_key.strip())
+    elif s.llm_provider in ("anthropic", "openai", "gemini"):
+        key_map = {
+            "anthropic": s.anthropic_api_key,
+            "openai": s.openai_api_key,
+            "gemini": getattr(s, "gemini_api_key", None),
+        }
+        key = key_map[s.llm_provider]
+        llm_available = bool(key and key.strip())
         llm_status = "operational" if llm_available else "missing_api_key"
-    elif s.llm_provider == "openai":
-        llm_available = bool(s.openai_api_key and s.openai_api_key.strip())
-        llm_status = "operational" if llm_available else "missing_api_key"
+        if s.llm_provider == "gemini":
+            _, _, _, llm_model = _resolve_openai_llm_params(s)
     else:
         llm_available = False
         llm_status = "unknown_provider"
 
     # Embedding status
+    emb_model = s.embedding_model
     if s.embedding_provider == "hashing":
         emb_status = "demo"
         emb_available = True
     elif s.embedding_provider in ("sentence_transformers", "sentence-transformers"):
         emb_status = "operational"
         emb_available = True
-    elif s.embedding_provider == "voyage":
-        emb_available = bool(s.voyage_api_key and s.voyage_api_key.strip())
+    elif s.embedding_provider in ("voyage", "openai", "gemini"):
+        emb_key_map = {
+            "voyage": s.voyage_api_key,
+            "openai": s.openai_api_key,
+            "gemini": getattr(s, "gemini_api_key", None),
+        }
+        emb_key = emb_key_map[s.embedding_provider]
+        emb_available = bool(emb_key and emb_key.strip())
         emb_status = "operational" if emb_available else "missing_api_key"
-    elif s.embedding_provider == "openai":
-        emb_available = bool(s.openai_api_key and s.openai_api_key.strip())
-        emb_status = "operational" if emb_available else "missing_api_key"
+        if s.embedding_provider == "gemini":
+            _, _, _, emb_model, _ = _resolve_openai_embedding_params(s)
     else:
         emb_available = False
         emb_status = "unknown_provider"
@@ -332,13 +429,13 @@ def check_provider_status(settings: Settings | None = None) -> dict[str, Any]:
         "mode": mode,
         "llm": {
             "provider": s.llm_provider,
-            "model": s.llm_model,
+            "model": llm_model,
             "status": llm_status,
             "available": llm_available,
         },
         "embeddings": {
             "provider": s.embedding_provider,
-            "model": s.embedding_model,
+            "model": emb_model,
             "dim": s.embedding_dim,
             "status": emb_status,
             "available": emb_available,
@@ -348,26 +445,23 @@ def check_provider_status(settings: Settings | None = None) -> dict[str, Any]:
 
 def get_llm(settings: Settings | None = None, fail_fast: bool = True) -> LLM:
     s = settings or get_settings()
-    if s.llm_provider == "anthropic":
-        if not s.anthropic_api_key or not s.anthropic_api_key.strip():
-            if fail_fast:
-                raise ProviderUnavailableError(
-                    "LLM provider 'anthropic' is configured, but ALPHA_ANTHROPIC_API_KEY is not set. "
-                    "Provide a valid API key or set ALPHA_LLM_PROVIDER='echo' for demo mode."
-                )
-            return EchoLLM(s)
-        return AnthropicLLM(s)
-    if s.llm_provider == "openai":
-        if not s.openai_api_key or not s.openai_api_key.strip():
-            if fail_fast:
-                raise ProviderUnavailableError(
-                    "LLM provider 'openai' is configured, but ALPHA_OPENAI_API_KEY is not set. "
-                    "Provide a valid API key or set ALPHA_LLM_PROVIDER='echo' for demo mode."
-                )
-            return EchoLLM(s)
-        return OpenAILLM(s)
     if s.llm_provider == "echo":
         return EchoLLM(s)
+    if s.llm_provider in ("anthropic", "openai", "gemini"):
+        key_env_map: dict[str, tuple[str | None, str, Callable[[Settings], LLM]]] = {
+            "anthropic": (s.anthropic_api_key, "ALPHA_ANTHROPIC_API_KEY", AnthropicLLM),
+            "openai": (s.openai_api_key, "ALPHA_OPENAI_API_KEY", OpenAILLM),
+            "gemini": (getattr(s, "gemini_api_key", None), "ALPHA_GEMINI_API_KEY", OpenAILLM),
+        }
+        key, env_name, cls = key_env_map[s.llm_provider]
+        if not key or not key.strip():
+            if fail_fast:
+                raise ProviderUnavailableError(
+                    f"LLM provider '{s.llm_provider}' is configured, but {env_name} is not set. "
+                    "Provide a valid API key or set ALPHA_LLM_PROVIDER='echo' for demo mode."
+                )
+            return EchoLLM(s)
+        return cls(s)
     raise ValueError(f"Unsupported LLM provider: {s.llm_provider}")
 
 
@@ -404,19 +498,34 @@ class VoyageEmbedder:
 
 class OpenAIEmbedder:
     def __init__(self, settings: Settings) -> None:
-        from openai import OpenAI
-
-        self._client = OpenAI(api_key=settings.openai_api_key)
-        self._model = settings.embedding_model
+        provider, api_key, base_url, model, batch_size = _resolve_openai_embedding_params(settings)
+        self._provider = provider
+        self._client = _build_openai_client(api_key, base_url=base_url)
+        self._model = model
+        self._batch_size = batch_size
+        self._max_retries = getattr(settings, "llm_max_retries", 3)
         self.dim = settings.embedding_dim
+
+    def _embed_batch(self, batch: list[str]) -> Any:
+        if self._provider == "gemini":
+            return self._client.embeddings.create(
+                input=batch, model=self._model, dimensions=self.dim
+            )
+        return self._client.embeddings.create(input=batch, model=self._model)
 
     def embed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         out: list[list[float]] = []
-        for i in range(0, len(texts), 128):
-            res = self._client.embeddings.create(
-                input=texts[i : i + 128], model=self._model
+        for i in range(0, len(texts), self._batch_size):
+            batch = texts[i : i + self._batch_size]
+            res = _retry_openai_call(
+                lambda: self._embed_batch(batch),
+                provider=self._provider,
+                model=self._model,
+                max_retries=self._max_retries,
             )
-            out.extend(d.embedding for d in res.data)
+            for d in res.data:
+                vec = [float(v) for v in d.embedding]
+                out.append(_l2_normalize(vec) if self._provider == "gemini" else vec)
         return out
 
 
@@ -451,24 +560,21 @@ def get_embedder(settings: Settings | None = None, fail_fast: bool = True) -> Em
     if s.embedding_provider in ("sentence_transformers", "sentence-transformers"):
         from alpha.knowledge.embeddings import SentenceTransformerEmbedder
         return SentenceTransformerEmbedder(s)
-    if s.embedding_provider == "voyage":
-        if not s.voyage_api_key or not s.voyage_api_key.strip():
+    if s.embedding_provider in ("voyage", "openai", "gemini"):
+        emb_key_map: dict[str, tuple[str | None, str, Callable[[Settings], Embedder]]] = {
+            "voyage": (s.voyage_api_key, "ALPHA_VOYAGE_API_KEY", VoyageEmbedder),
+            "openai": (s.openai_api_key, "ALPHA_OPENAI_API_KEY", OpenAIEmbedder),
+            "gemini": (getattr(s, "gemini_api_key", None), "ALPHA_GEMINI_API_KEY", OpenAIEmbedder),
+        }
+        key, env_name, cls = emb_key_map[s.embedding_provider]
+        if not key or not key.strip():
             if fail_fast:
                 raise ProviderUnavailableError(
-                    "Embedding provider 'voyage' is configured, but ALPHA_VOYAGE_API_KEY is not set. "
+                    f"Embedding provider '{s.embedding_provider}' is configured, but {env_name} is not set. "
                     "Provide a valid API key or set ALPHA_EMBEDDING_PROVIDER='hashing' for demo mode."
                 )
             return HashingEmbedder(dim=s.embedding_dim)
-        return VoyageEmbedder(s)
-    if s.embedding_provider == "openai":
-        if not s.openai_api_key or not s.openai_api_key.strip():
-            if fail_fast:
-                raise ProviderUnavailableError(
-                    "Embedding provider 'openai' is configured, but ALPHA_OPENAI_API_KEY is not set. "
-                    "Provide a valid API key or set ALPHA_EMBEDDING_PROVIDER='hashing' for demo mode."
-                )
-            return HashingEmbedder(dim=s.embedding_dim)
-        return OpenAIEmbedder(s)
+        return cls(s)
     if s.embedding_provider == "hashing":
         return HashingEmbedder(dim=s.embedding_dim)
     raise ValueError(f"Unsupported embedding provider: {s.embedding_provider}")

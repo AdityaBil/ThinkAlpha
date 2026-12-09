@@ -23,20 +23,25 @@ class Settings(BaseSettings):
     strict_backends: bool = False
 
     # --- LLM ---
-    llm_provider: Literal["anthropic", "openai", "echo"] = "anthropic"
+    llm_provider: Literal["anthropic", "openai", "gemini", "echo"] = "anthropic"
     llm_model: str = "claude-sonnet-4-5"
     llm_max_tokens: int = 4096
     llm_temperature: float = 0.0
     llm_max_retries: int = 3
     llm_timeout_seconds: float = 60.0
+    llm_base_url: str | None = None
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
+    gemini_api_key: str | None = None
 
     # --- embeddings ---
-    embedding_provider: Literal["voyage", "openai", "hashing", "sentence_transformers"] = "hashing"
+    embedding_provider: Literal[
+        "voyage", "openai", "gemini", "hashing", "sentence_transformers"
+    ] = "hashing"
     embedding_model: str = "voyage-finance-2"
     sentence_transformer_model: str = "all-MiniLM-L6-v2"
     embedding_dim: int = 1024
+    embedding_base_url: str | None = None
     voyage_api_key: str | None = None
 
     # --- stores ---

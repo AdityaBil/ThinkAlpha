@@ -11,19 +11,17 @@ services:
       sizeGB: 1
     envVars:
       - key: ALPHA_LLM_PROVIDER
-        value: anthropic
+        value: gemini
       - key: ALPHA_LLM_MODEL
-        value: claude-sonnet-4-5
-      - key: ALPHA_ANTHROPIC_API_KEY
+        value: gemini-2.5-flash
+      - key: ALPHA_GEMINI_API_KEY
         sync: false
       - key: ALPHA_EMBEDDING_PROVIDER
-        value: voyage
+        value: gemini
       - key: ALPHA_EMBEDDING_MODEL
-        value: voyage-finance-2
+        value: gemini-embedding-001
       - key: ALPHA_EMBEDDING_DIM
         value: "1024"
-      - key: ALPHA_VOYAGE_API_KEY
-        sync: false
       - key: ALPHA_VECTOR_BACKEND
         value: memory
       - key: ALPHA_GRAPH_BACKEND

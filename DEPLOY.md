@@ -9,9 +9,9 @@ This guide explains the easiest ways to put **ThinkAlpha** online or run the ful
 1. **Demo mode vs. Live AI mode**
    - **Demo mode** needs **no API keys**. You can browse the sample Apple research report, signals, and backtest right away.
    - **Live AI mode** (real SEC 10-K/10-Q ingestion and real AI answers) requires:
-     - `ALPHA_ANTHROPIC_API_KEY` (from [console.anthropic.com](https://console.anthropic.com)) or `ALPHA_OPENAI_API_KEY` (from [platform.openai.com](https://platform.openai.com))
+     - `ALPHA_GEMINI_API_KEY` (free tier from [aistudio.google.com](https://aistudio.google.com)) — or `ALPHA_ANTHROPIC_API_KEY` / `ALPHA_OPENAI_API_KEY`
      - A real `ALPHA_SEC_USER_AGENT` in `"Your Name your@email.com"` format (required by SEC EDGAR)
-     - Optionally `ALPHA_VOYAGE_API_KEY` (for `voyage` semantic search; or leave `ALPHA_EMBEDDING_PROVIDER=hashing` / `openai`)
+     - Optionally `ALPHA_VOYAGE_API_KEY` if you switch `ALPHA_EMBEDDING_PROVIDER=voyage` (Gemini embeddings work automatically with `ALPHA_GEMINI_API_KEY`)
 2. **Protect your public site**
    - If you deploy this on a public URL, **set `ALPHA_API_KEY`** to a strong secret password. Otherwise anyone on the internet could trigger expensive AI requests on your account.
    - When `ALPHA_API_KEY` is set, the web UI will automatically ask you for that key the first time you run research or add filings.
@@ -27,8 +27,7 @@ This repository includes a ready-to-use `Dockerfile` and `render.yaml`.
 2. Create an account on [Render](https://render.com).
 3. In Render, click **New +** → **Blueprint**, connect your GitHub repository, and select `render.yaml`.
 4. Render will ask you to fill in the secret environment variables:
-   - `ALPHA_ANTHROPIC_API_KEY`: your Anthropic API key
-   - `ALPHA_VOYAGE_API_KEY`: your Voyage API key (or change `ALPHA_EMBEDDING_PROVIDER` to `hashing` or `openai`)
+   - `ALPHA_GEMINI_API_KEY`: paste your Google AI Studio Gemini API key
    - `ALPHA_SEC_USER_AGENT`: e.g. `Jane Doe jane@yourdomain.com`
 5. Click **Apply**. Render builds the frontend, installs the backend, attaches a 1 GB persistent disk at `/app/data`, auto-generates `ALPHA_API_KEY`, and gives you a live `https://...onrender.com` URL.
 6. Find your auto-generated `ALPHA_API_KEY` inside your Render service's **Environment** tab so you can enter it in the web UI when prompted.

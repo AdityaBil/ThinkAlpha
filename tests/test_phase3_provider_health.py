@@ -191,3 +191,112 @@ def test_voyage_embedder_normalizes_int_or_float_embeddings(monkeypatch):
     vectors = emb.embed(["a", "b"], is_query=True)
     assert vectors == [[1.0, 2.0], [0.5, 1.5]]
     assert all(isinstance(v, float) for row in vectors for v in row)
+
+
+def test_gemini_provider_status_and_fail_fast():
+    s_missing = Settings(llm_provider="gemini", gemini_api_key=None, embedding_provider="gemini")
+    st_missing = check_provider_status(s_missing)
+    assert st_missing["mode"] == "configured_unavailable"
+    assert st_missing["llm"]["status"] == "missing_api_key"
+    assert st_missing["llm"]["model"] == "gemini-2.5-flash"
+    assert st_missing["embeddings"]["status"] == "missing_api_key"
+    assert st_missing["embeddings"]["model"] == "gemini-embedding-001"
+
+    with pytest.raises(ProviderUnavailableError, match="ALPHA_GEMINI_API_KEY is not set"):
+        get_llm(s_missing, fail_fast=True)
+    with pytest.raises(ProviderUnavailableError, match="ALPHA_GEMINI_API_KEY is not set"):
+        get_embedder(s_missing, fail_fast=True)
+
+    assert isinstance(get_llm(s_missing, fail_fast=False), EchoLLM)
+
+    s_ok = Settings(llm_provider="gemini", gemini_api_key="gm-test-key", embedding_provider="gemini")
+    st_ok = check_provider_status(s_ok)
+    assert st_ok["mode"] == "operational"
+    assert st_ok["llm"]["available"] is True
+    assert st_ok["embeddings"]["available"] is True
+
+
+def test_gemini_openai_llm_and_embedder_wiring(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from alpha.llm import GEMINI_OPENAI_BASE_URL, OpenAIEmbedder
+
+    captured: dict = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            captured["client_kwargs"] = kwargs
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create_chat)
+            )
+            self.embeddings = SimpleNamespace(create=self._create_embeddings)
+
+        def _create_chat(self, **kwargs):
+            captured["chat_kwargs"] = kwargs
+            tc = SimpleNamespace(
+                id="call_1",
+                function=SimpleNamespace(name="calculator", arguments='{"expression": "2+2"}'),
+            )
+            msg = SimpleNamespace(content="ok", tool_calls=[tc])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(total_tokens=42),
+            )
+
+        def _create_embeddings(self, **kwargs):
+            captured.setdefault("embed_calls", []).append(kwargs)
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[3.0, 4.0]) for _ in kwargs["input"]]
+            )
+
+    class _DummyError(Exception):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            OpenAI=_FakeOpenAI,
+            RateLimitError=_DummyError,
+            APIConnectionError=_DummyError,
+            InternalServerError=_DummyError,
+            APITimeoutError=_DummyError,
+        ),
+    )
+
+    s_gemini = Settings(
+        llm_provider="gemini",
+        gemini_api_key="gm-key",
+        embedding_provider="gemini",
+        embedding_dim=2,
+    )
+    llm = get_llm(s_gemini)
+    assert isinstance(llm, OpenAILLM)
+    resp = llm.complete(
+        "Compute 2+2",
+        system="sys",
+        tools=[{"name": "calculator", "description": "calc", "input_schema": {"type": "object"}}],
+    )
+    assert captured["client_kwargs"]["base_url"] == GEMINI_OPENAI_BASE_URL
+    assert captured["chat_kwargs"]["model"] == "gemini-2.5-flash"
+    assert captured["chat_kwargs"]["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "calculator",
+                "description": "calc",
+                "parameters": {"type": "object"},
+            },
+        }
+    ]
+    assert resp.tool_calls == [{"name": "calculator", "input": {"expression": "2+2"}, "id": "call_1"}]
+
+    emb = get_embedder(s_gemini)
+    assert isinstance(emb, OpenAIEmbedder)
+    vecs = emb.embed([f"chunk {i}" for i in range(20)])
+    assert len(vecs) == 20
+    assert [len(c["input"]) for c in captured["embed_calls"]] == [16, 4]
+    assert captured["embed_calls"][0]["model"] == "gemini-embedding-001"
+    assert captured["embed_calls"][0]["dimensions"] == 2
+    assert vecs[0] == pytest.approx([0.6, 0.8])
