@@ -1,4 +1,28 @@
 import { SAMPLE_DATA } from './components/sampleData.js';
+import { initFxControls } from './fx/fxControls.js';
+import { initFisheyeLens } from './fx/fisheyeLens.js';
+import { initLiquidTitleReveal } from './fx/liquidTitleReveal.js';
+import { initBackgroundCanvas } from './fx/backgroundCanvas.js';
+import {
+  initWireframeSystem,
+  triggerRenderPass,
+  updateValidationWireframe,
+} from './fx/wireframeRender.js';
+import {
+  animateNumberCountUp,
+  bindEvidenceInteractions,
+  createEmptyIllustrationHtml,
+  createHorizonPillHtml,
+  renderCalibrationChart,
+  renderConfidenceGauge,
+  renderOutcomesDotPlot,
+  renderSampleSizeGauge,
+  renderSignalLegend,
+  renderToneMeter,
+  renderTrailNodeMap,
+  stampElement,
+  updatePipelinePlotter,
+} from './fx/dataVisuals.js';
 
 const appState = {
   currentResearch: null,
@@ -34,6 +58,13 @@ async function apiFetch(url, options = {}) {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  initFxControls();
+  initFisheyeLens();
+  initBackgroundCanvas();
+  initLiquidTitleReveal();
+  initWireframeSystem();
+  renderSignalLegend(document.getElementById('signal-legend'));
+
   bindNavigation();
   bindLanding();
   bindResearchForm();
@@ -41,6 +72,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindSignalFilters();
   bindIngestion();
   bindBannerDismiss();
+  document.querySelector('.advanced-card')?.addEventListener('toggle', (event) => {
+    const summary = event.currentTarget.querySelector('summary');
+    if (summary) summary.textContent = event.currentTarget.open ? 'Hide reasoning trail' : 'Show reasoning trail';
+  });
   document.getElementById('btn-seed-sample')?.addEventListener('click', () => loadSampleData(true));
   document.getElementById('research-ticker')?.addEventListener('input', updateCutoffHint);
   document.getElementById('research-cutoff')?.addEventListener('change', updateCutoffHint);
@@ -88,6 +123,9 @@ function switchView(view) {
     const isMatch = panel.dataset.viewPanel === view;
     panel.hidden = !isMatch;
     panel.classList.toggle('active', isMatch);
+    if (isMatch) {
+      triggerRenderPass(panel, `VIEW // ${view.toUpperCase()}`);
+    }
   });
   syncTrackerVisibility();
   const workspace = document.getElementById('workspace');
@@ -151,7 +189,7 @@ const TICKER_CIK_MAP = {
   SPY: '0000884394',
 };
 
-function setIngestProgress({ stage = 'Starting…', message = '', progress = 0, state = 'running' }) {
+function setIngestProgress({ stage = 'Starting…', message = '', progress = 0, state = 'running', stageKey = 'queued' }) {
   const pct = Math.max(0, Math.min(100, Math.round(progress || 0)));
   const wrap = document.getElementById('ingest-progress-wrap');
   const stageEl = document.getElementById('ingest-progress-stage');
@@ -175,11 +213,13 @@ function setIngestProgress({ stage = 'Starting…', message = '', progress = 0, 
     toast.classList.toggle('error', state === 'error');
     toast.classList.toggle('warning', state === 'warning');
     toast.classList.toggle('done', state === 'done');
+    if (state === 'done') stampElement(toast);
   }
   if (toastTitle) toastTitle.textContent = stage;
   if (toastPct) toastPct.textContent = state === 'error' ? '!' : `${pct}%`;
   if (toastSub) toastSub.textContent = message;
   if (toastBar) toastBar.style.width = `${pct}%`;
+  updatePipelinePlotter(document.getElementById('ingest-plotter'), 'ingest', stageKey, state);
 }
 
 function bindIngestion() {
@@ -323,6 +363,7 @@ function bindIngestion() {
         message: banner.textContent,
         progress: 100,
         state: warnings.length ? 'warning' : 'done',
+        stageKey: 'done',
       });
 
       applyIngestedTickerToForm(data.ticker || requestedTicker, data.latest_as_of);
@@ -404,6 +445,7 @@ async function pollIngestJob(jobId, label) {
       message: job.message || 'Working…',
       progress: Number(job.progress || 8),
       state: 'running',
+      stageKey: job.stage || 'queued',
     });
   }
   throw new Error('Filing ingestion timed out after 3 minutes.');
@@ -598,7 +640,7 @@ async function runResearch(ticker, cutoff, question) {
   tracker.classList.remove('error');
   if (dismiss) dismiss.hidden = true;
   submit.disabled = true;
-  setTracker('Preparing research', 'Checking indexed filings…');
+  setTracker('Preparing research', 'Checking indexed filings…', 'checking');
   try {
     const response = await apiFetch('/research', {
       method: 'POST',
@@ -614,7 +656,10 @@ async function runResearch(ticker, cutoff, question) {
     await pollResearch(job.job_id);
     if (appState.activeView !== 'overview') {
       switchView('overview');
+    } else {
+      triggerRenderPass(document.getElementById('view-overview'), 'LIVE READOUT');
     }
+    stampElement(document.getElementById('readout-mode-badge'));
   } catch (err) {
     failed = true;
     appState.trackerError = true;
@@ -624,7 +669,7 @@ async function runResearch(ticker, cutoff, question) {
       err instanceof Error && err.message && err.message !== 'Failed to fetch'
         ? err.message
         : 'Could not reach the backend server. Check that the service is running and try again.';
-    setTracker('Research failed', message);
+    setTracker('Research failed', message, 'checking', 'error');
     syncTrackerVisibility();
   } finally {
     if (!failed) tracker.hidden = true;
@@ -646,7 +691,7 @@ async function pollResearch(jobId) {
     if (data.status === 'running' || data.status === 'queued') {
       const title = `${formatStageLabel(data.stage, 'Researching')} (${elapsed}s)`;
       const msg = data.message || 'Retrieving documents and comparing evidence…';
-      setTracker(title, msg);
+      setTracker(title, msg, data.stage || 'checking');
       continue;
     }
     if (data.report_markdown) {
@@ -660,9 +705,10 @@ async function pollResearch(jobId) {
   throw new Error('Research timed out');
 }
 
-function setTracker(title, copy) {
+function setTracker(title, copy, stageKey = 'checking', state = 'running') {
   document.getElementById('tracker-status-label').textContent = title;
   document.getElementById('tracker-subtext').textContent = copy;
+  updatePipelinePlotter(document.getElementById('research-plotter'), 'research', stageKey, state);
 }
 
 function renderAll() {
@@ -697,16 +743,23 @@ function renderOverview() {
   document.getElementById('report-meta-date').textContent = `As of ${date}`;
   document.getElementById('thesis-title').textContent = shortTitle(research.question || 'Research conclusion');
   document.getElementById('thesis-summary').textContent = summaryFromResearch(research);
-  document.getElementById('avg-confidence-val').textContent = confidence ? `${Math.round(confidence * 100)}%` : '—';
+  renderConfidenceGauge(document.getElementById('confidence-gauge-slot'), confidence);
+  animateNumberCountUp(
+    document.getElementById('avg-confidence-val'),
+    confidence ? Math.round(confidence * 100) : null,
+    { suffix: '%' },
+  );
   document.getElementById('confidence-context').textContent = signals.length < 3 ? 'Early read' : 'Evidence-weighted read';
-  document.getElementById('findings-count').textContent = analysis.findings?.length ?? 0;
-  document.getElementById('signals-generated-count').textContent = signals.length;
+  animateNumberCountUp(document.getElementById('findings-count'), analysis.findings?.length ?? 0);
+  animateNumberCountUp(document.getElementById('signals-generated-count'), signals.length);
   document.getElementById('management-tone-val').textContent = toneLabel(tone);
+  renderToneMeter(document.getElementById('tone-meter-slot'), tone);
   document.getElementById('report-markdown-container').innerHTML = renderMarkdown(
     research.report_markdown || 'No report available yet.',
   );
   renderFindings(analysis.findings || []);
   renderTrail(research.trail);
+  bindEvidenceInteractions(document.getElementById('view-overview'));
 }
 
 function renderFindings(findings) {
@@ -737,22 +790,33 @@ function renderSignals() {
   document.getElementById('signal-summary').textContent =
     `${filtered.length} of ${appState.signals.length} hypotheses shown · evidence stays attached`;
   if (!filtered.length) {
-    container.innerHTML = '<div class="paper-card empty-state">No signals match these filters.</div>';
+    container.innerHTML = createEmptyIllustrationHtml(
+      'signals',
+      'No signals match these filters',
+      'Try lowering the minimum confidence slider or switching the direction filter back to all directions.',
+    );
     return;
   }
   container.innerHTML = filtered
     .map((signal) => {
       const dir = (signal.direction || 'neutral').toLowerCase();
-      const rawConf = signal.confidence ?? 0;
-      const confidence = signal.calibrated_confidence ?? rawConf;
+      const rawConf = Math.max(0, Math.min(1, signal.confidence ?? 0));
+      const confidence = Math.max(0, Math.min(1, signal.calibrated_confidence ?? rawConf));
       const hasCalibratedDiff = signal.calibrated_confidence != null && Math.abs(confidence - rawConf) > 0.005;
       const confLabel = hasCalibratedDiff
         ? `${Math.round(confidence * 100)}% <span class="raw-conf-note">(raw ${Math.round(rawConf * 100)}%)</span>`
         : `${Math.round(confidence * 100)}%`;
+      const dualTicks = hasCalibratedDiff
+        ? `<span class="confidence-tick" style="left:${(confidence * 100).toFixed(1)}%" title="Calibrated: ${Math.round(confidence * 100)}%"></span><span class="confidence-tick confidence-tick--raw" style="left:${(rawConf * 100).toFixed(1)}%" title="Raw: ${Math.round(rawConf * 100)}%"></span>`
+        : `<span class="confidence-tick" style="left:${(confidence * 100).toFixed(1)}%" title="Confidence: ${Math.round(confidence * 100)}%"></span>`;
+      const tickLegend = hasCalibratedDiff
+        ? `<div class="confidence-tick-legend"><span>solid tick = calibrated (${Math.round(confidence * 100)}%)</span><span>dashed tick = raw (${Math.round(rawConf * 100)}%)</span></div>`
+        : '';
       const evidence = (signal.evidence || []).map(renderEvidence).join('');
-      return `<article class="signal-card"><div class="signal-card-header"><div><span class="signal-ticker">${escapeHtml(signal.ticker || '—')}</span><span class="direction-badge ${dir}">${escapeHtml(dir)}</span></div><span class="signal-type">${formatLabel(signal.signal_type)}</span></div><div class="confidence-row"><span>${hasCalibratedDiff ? 'Calibrated confidence' : 'Confidence'}</span><strong>${confLabel}</strong></div><div class="confidence-track"><div class="confidence-fill" style="width:${Math.max(0, Math.min(100, confidence * 100))}%"></div></div><div class="signal-rationale">${escapeHtml(signal.rationale || 'No rationale provided.')}</div><div class="signal-card-footer"><span>${signal.horizon_days || 21}-day horizon · ${signal.generated_at ? signal.generated_at.slice(0, 10) : '—'}</span>${evidence ? `<details><summary>Read ${signal.evidence.length === 1 ? 'evidence' : `${signal.evidence.length} quotes`}</summary>${evidence}</details>` : ''}</div></article>`;
+      return `<article class="signal-card"><div class="signal-card-header"><div><span class="signal-ticker">${escapeHtml(signal.ticker || '—')}</span><span class="direction-badge ${dir}">${escapeHtml(dir)}</span></div><span class="signal-type">${formatLabel(signal.signal_type)}</span></div><div class="confidence-row"><span>${hasCalibratedDiff ? 'Calibrated confidence' : 'Confidence'}</span><strong>${confLabel}</strong></div><div class="confidence-track"><div class="confidence-fill ${dir}" style="width:${(confidence * 100).toFixed(1)}%"></div>${dualTicks}</div>${tickLegend}<div class="signal-rationale">${escapeHtml(signal.rationale || 'No rationale provided.')}</div><div class="signal-card-footer"><span>${createHorizonPillHtml(signal.horizon_days || 21)} · ${signal.generated_at ? escapeHtml(signal.generated_at.slice(0, 10)) : '—'}</span>${evidence ? `<details><summary>Read ${signal.evidence.length === 1 ? 'evidence' : `${signal.evidence.length} quotes`}</summary>${evidence}</details>` : ''}</div></article>`;
     })
     .join('');
+  bindEvidenceInteractions(container);
 }
 
 function renderValidation() {
@@ -767,47 +831,37 @@ function renderValidation() {
   document.getElementById('validation-copy').textContent = reliable
     ? `${n} realized signals are available. Keep testing out of sample before relying on the result.`
     : `${n} realized signals are available. Treat these metrics as directional only; aim for at least 30 out-of-sample signals.`;
-  document.getElementById('metric-hit-rate').textContent = n ? `${((report.hit_rate || 0) * 100).toFixed(1)}%` : '—';
+  renderSampleSizeGauge(document.getElementById('sample-size-gauge-slot'), n, 30);
+  updateValidationWireframe(n, 30);
+  animateNumberCountUp(document.getElementById('metric-hit-rate'), n ? (report.hit_rate || 0) * 100 : null, {
+    decimals: 1,
+    suffix: '%',
+  });
   document.getElementById('metric-hit-sub').textContent = n ? `${Math.round((report.hit_rate || 0) * n)} of ${n} signals` : 'No observations';
   document.getElementById('metric-mean-excess').textContent = n ? formatPercent(report.mean_return) : '—';
   document.getElementById('metric-ic').textContent = n ? formatNumber(report.information_coefficient, 3) : '—';
   document.getElementById('metric-sharpe').textContent = n ? formatNumber(report.sharpe, 2) : '—';
   const buckets = Object.entries(report.confidence_buckets || {});
-  document.getElementById('calibration-chart-container').innerHTML = buckets.length
-    ? buckets
-        .map(
-          ([label, value]) =>
-            `<div class="calibration-row"><span>${escapeHtml(label)}</span><div class="calibration-track"><div class="calibration-fill ${value < 0 ? 'negative' : ''}" style="width:${Math.min(100, Math.max(8, Math.abs(value) * 100 * 12))}%"></div></div><strong class="calibration-return ${value < 0 ? 'negative' : 'positive'}">${formatPercent(value)}</strong></div>`,
-        )
-        .join('')
-    : '<p class="empty-state">No calibration buckets available.</p>';
+  renderCalibrationChart(document.getElementById('calibration-chart-container'), buckets);
   const outcomes = report.outcomes || [];
-  document.getElementById('outcomes-list').innerHTML = outcomes.length
-    ? outcomes
-        .map(
-          (outcome) =>
-            `<div class="outcome-row"><strong>${escapeHtml(outcome.signal_id || 'Signal')}</strong><span>${formatPercent(outcome.excess_return ?? outcome.raw_return)}</span><b class="${outcome.hit ? 'positive' : 'negative'}">${outcome.hit ? 'Hit' : 'Miss'}</b></div>`,
-        )
-        .join('')
-    : '<p class="empty-state">No realized outcomes available.</p>';
+  renderOutcomesDotPlot(document.getElementById('outcomes-list'), outcomes);
 }
 
 function renderTrail(trail) {
   const steps = trail?.steps || [];
   document.getElementById('trail-steps-count').textContent = steps.length;
   document.getElementById('trail-tokens-count').textContent = (trail?.total_tokens || 0).toLocaleString();
-  document.getElementById('timeline-container').innerHTML = steps.length
-    ? steps
-        .map(
-          (step) =>
-            `<div class="timeline-step"><strong>${escapeHtml(step.kind || 'step')}</strong><p>${escapeHtml(step.thought || '')}</p></div>`,
-        )
-        .join('')
-    : '<p class="empty-state">No reasoning trail available.</p>';
+  renderTrailNodeMap(document.getElementById('timeline-container'), steps);
 }
 
 function renderEvidence(evidence) {
-  return `<blockquote class="evidence-quote">“${escapeHtml(evidence.quote || '')}”<span class="evidence-meta">${evidence.as_of ? `Available ${evidence.as_of.slice(0, 10)}` : 'Source date unavailable'}</span></blockquote>`;
+  const rawQuote = String(evidence.quote || '');
+  const chunkId = evidence.chunk_id ? String(evidence.chunk_id) : '';
+  const avail = evidence.as_of ? `Available ${escapeHtml(evidence.as_of.slice(0, 10))}` : 'Source date unavailable';
+  const chunkPill = chunkId
+    ? `<button type="button" class="chunk-pill" data-chunk-id="${escapeHtml(chunkId)}" title="Highlight linked quotes">${escapeHtml(chunkId)}</button>`
+    : '';
+  return `<blockquote class="evidence-quote" data-raw-quote="${escapeHtml(rawQuote)}"><button type="button" class="quote-copy-btn" aria-label="Copy quote" title="Copy quote">⧉</button>“${escapeHtml(rawQuote)}”<span class="evidence-meta"><span>${avail}</span>${chunkPill}</span></blockquote>`;
 }
 
 function summaryFromResearch(research) {

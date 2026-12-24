@@ -1,0 +1,197 @@
+/* ==========================================================================
+   ThinkAlpha — Motion System, Smooth Reveals, Calm Mode & Reduced Motion
+   ========================================================================== */
+
+@keyframes scanSweep {
+  0%, 72% {
+    transform: translateY(-20vh);
+    opacity: 0;
+  }
+  76% {
+    opacity: 0.72;
+  }
+  94% {
+    transform: translateY(125vh);
+    opacity: 0.6;
+  }
+  100% {
+    transform: translateY(130vh);
+    opacity: 0;
+  }
+}
+
+@keyframes floatScrap {
+  0%, 100% {
+    transform: translateY(0) rotate(-1deg);
+  }
+  50% {
+    transform: translateY(-8px) rotate(1.5deg);
+  }
+}
+
+@keyframes crtRefresh {
+  0% { transform: translateY(0); }
+  100% { transform: translateY(420%); }
+}
+
+@keyframes crtMainFlicker {
+  0%, 92%, 100% { opacity: 1; }
+  93% { opacity: 0.88; }
+  94% { opacity: 1; }
+  97% { opacity: 0.93; }
+  98% { opacity: 1; }
+}
+
+@keyframes crtSplitCyan {
+  0%, 84%, 100% { transform: translate(-3px, -0.5px); }
+  85% { transform: translate(-5px, 0.5px); }
+  87% { transform: translate(-2.2px, -1px); }
+  89% { transform: translate(-3.4px, -0.5px); }
+}
+
+@keyframes crtSplitTerra {
+  0%, 78%, 100% { transform: translate(3px, 0.7px); }
+  79% { transform: translate(5.2px, -0.4px); }
+  81% { transform: translate(2.1px, 1.2px); }
+  83% { transform: translate(3.2px, 0.7px); }
+}
+
+@keyframes crtSliceBurst {
+  0%, 86%, 100% { opacity: 0; transform: translateX(0); }
+  87% { opacity: 0.72; transform: translateX(7px); clip-path: inset(18% 0 66% 0); }
+  88.5% { opacity: 0.65; transform: translateX(-6px); clip-path: inset(56% 0 26% 0); }
+  90% { opacity: 0; transform: translateX(0); }
+}
+
+@keyframes rippleExpand {
+  0% {
+    transform: translate(-50%, -50%) scale(0.15);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(13);
+    opacity: 0;
+  }
+}
+
+@keyframes stampSlam {
+  0% {
+    opacity: 0;
+    transform: scale(1.28) rotate(-7deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(0.95) rotate(1.5deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(-1.5deg);
+  }
+}
+
+.stamp-entrance {
+  animation: stampSlam 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes renderPassFade {
+  0% { opacity: 0.95; }
+  75% { opacity: 0.6; }
+  100% { opacity: 0; }
+}
+
+@keyframes renderPassScan {
+  0% { top: 0%; }
+  100% { top: 100%; }
+}
+
+@keyframes railPulse {
+  0%, 100% { opacity: 0.45; transform: scaleX(0.5); }
+  50% { opacity: 1; transform: scaleX(1); }
+}
+
+@keyframes fisheyePulse {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.045); }
+  100% { transform: scale(1); }
+}
+
+.is-optic-pulse {
+  animation: fisheyePulse 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Smooth <details> disclosure reveal */
+details[open] > :not(summary) {
+  animation: detailsReveal 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes detailsReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+details > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+details > summary::-webkit-details-marker {
+  display: none;
+}
+
+details > summary::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 10px;
+  color: var(--sage);
+  transition: transform 0.2s ease;
+}
+
+details[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+/* Calm mode toggle (user-controlled motion dial-down) */
+html[data-fx-calm="on"] .desk-scanner-sweep,
+html[data-fx-calm="on"] .ephemera-candles,
+html[data-fx-calm="on"] .plotter-rail.is-active::after {
+  animation: none !important;
+}
+
+html[data-fx-calm="on"] .desk-scanner-sweep {
+  opacity: 0 !important;
+}
+
+/* Keep smooth reduced-motion accessibility strict across everything */
+@media (prefers-reduced-motion: reduce) {
+  .desk-scanner-sweep,
+  .ephemera-candles,
+  .title-crt-layer::before,
+  .crt-channel,
+  .plotter-rail.is-active::after,
+  .render-pass-overlay,
+  .render-pass-scanline,
+  .title-degauss-ring,
+  .stamp-entrance,
+  .is-optic-pulse {
+    animation: none !important;
+  }
+  .desk-scanner-sweep,
+  .render-pass-overlay {
+    display: none !important;
+  }
+  .wire-draw-path,
+  .wire-draw-brackets {
+    stroke-dashoffset: 0 !important;
+    transition: none !important;
+  }
+  .wire-draw-path { opacity: 0 !important; }
+  .wire-draw-brackets { opacity: 0.4 !important; }
+}

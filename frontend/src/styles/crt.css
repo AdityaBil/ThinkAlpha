@@ -1,0 +1,299 @@
+/* ==========================================================================
+   ThinkAlpha — Liquid Cursor Reveal → CRT Distortion Hero Title
+   Applies strictly to the "Think Smarter / Trade better" lines inside .landing-hero h1.
+   .tagline-punchline remains crisp, static, and completely untouched underneath.
+   ========================================================================== */
+
+:root {
+  --crt-bg: #101713;
+  --crt-cyan: #7fffe4;
+  --crt-amber: #f2c14e;
+  --crt-terra: #ef7456;
+  --crt-sage: #9be8ba;
+}
+
+/* Inline wrapper placed inside <h1> around ONLY the first two lines */
+.title-reveal-stage {
+  position: relative;
+  display: inline-block;
+  margin: -18px -22px -6px -22px;
+  padding: 18px 22px 14px 22px;
+  cursor: crosshair;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  isolation: isolate;
+}
+
+/* Base layer: crisp editorial serif (identical to original hero h1) */
+.title-base-layer {
+  display: block;
+  position: relative;
+  z-index: 1;
+}
+
+.title-base-layer em {
+  color: var(--sage);
+  font-style: italic;
+}
+
+/* Decorative CRT duplicate layer — pixel-aligned, masked by SVG gooey metaball mask */
+.title-crt-layer {
+  position: absolute;
+  inset: 0;
+  padding: 18px 22px 14px 22px;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.24s ease;
+  /* Dark phosphor CRT backdrop + halftone phosphor dot matrix */
+  background:
+    radial-gradient(rgba(127, 255, 228, 0.085) 0.75px, transparent 0.75px) 0 0 / 5px 5px,
+    repeating-linear-gradient(
+      0deg,
+      rgba(0, 0, 0, 0.34) 0px,
+      rgba(0, 0, 0, 0.34) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    radial-gradient(120% 100% at 50% 50%, #15211a 0%, #0d1410 70%, #080c09 100%);
+  border-radius: 10px;
+  overflow: hidden;
+  /* Subtle barrel glow shadow when revealed */
+  box-shadow:
+    inset 0 0 28px rgba(127, 255, 228, 0.18),
+    inset 0 0 8px rgba(242, 193, 78, 0.12);
+  will-change: opacity;
+}
+
+.title-reveal-stage.is-revealed .title-crt-layer {
+  opacity: 1;
+}
+
+/* Slow rolling phosphor refresh bar inside CRT aperture */
+.title-crt-layer::before {
+  content: "";
+  position: absolute;
+  left: -4%;
+  right: -4%;
+  top: -30%;
+  height: 34%;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(127, 255, 228, 0.05) 35%,
+    rgba(127, 255, 228, 0.18) 52%,
+    rgba(242, 193, 78, 0.09) 62%,
+    transparent 100%
+  );
+  animation: crtRefresh 3.8s linear infinite;
+  pointer-events: none;
+  z-index: 5;
+}
+
+/* Subtle curved CRT barrel shimmer / vignette inside reveal */
+.title-crt-layer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(115deg, rgba(255, 255, 255, 0.06) 0%, transparent 28%, transparent 72%, rgba(127, 255, 228, 0.05) 100%),
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 90, 90, 0.03) 0px,
+      rgba(90, 255, 190, 0.03) 1px,
+      rgba(90, 180, 255, 0.03) 2px
+    );
+  pointer-events: none;
+  z-index: 6;
+}
+
+/* Chromatic aberration RGB text channels (exact same font metrics as .title-base-layer!) */
+.crt-text-stack {
+  position: relative;
+  display: block;
+}
+
+.crt-channel {
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
+
+.crt-channel--main {
+  position: relative;
+  z-index: 3;
+  color: #f3fff9;
+  text-shadow:
+    0 0 10px rgba(127, 255, 228, 0.58),
+    0 0 22px rgba(127, 255, 228, 0.25);
+  animation: crtMainFlicker 5.5s steps(1, end) infinite;
+}
+
+.crt-channel--main em {
+  color: var(--crt-cyan);
+  font-style: italic;
+  text-shadow: 0 0 14px rgba(127, 255, 228, 0.72);
+}
+
+.crt-channel--main .underline-word::after {
+  border-top-color: var(--crt-amber);
+  box-shadow: 0 -2px 10px rgba(242, 193, 78, 0.55);
+}
+
+.crt-channel--cyan,
+.crt-channel--terra,
+.crt-channel--sage {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  mix-blend-mode: screen;
+  opacity: 0.78;
+}
+
+.crt-channel--cyan {
+  color: var(--crt-cyan);
+  transform: translate(-3.2px, -0.5px);
+  animation: crtSplitCyan 4.2s steps(2, end) infinite;
+}
+
+.crt-channel--cyan em { color: var(--crt-cyan); }
+.crt-channel--cyan .underline-word::after { border-top-color: var(--crt-cyan); }
+
+.crt-channel--terra {
+  color: var(--crt-terra);
+  transform: translate(3.2px, 0.8px);
+  animation: crtSplitTerra 3.6s steps(2, end) infinite;
+}
+
+.crt-channel--terra em { color: var(--crt-terra); }
+.crt-channel--terra .underline-word::after { border-top-color: var(--crt-terra); }
+
+.crt-channel--sage {
+  color: var(--crt-sage);
+  opacity: 0.35;
+  transform: translate(1.2px, -1.6px);
+}
+
+.crt-channel--sage em { color: var(--crt-sage); }
+.crt-channel--sage .underline-word::after { border-top-color: var(--crt-sage); }
+
+/* Micro horizontal slice glitch burst layer */
+.crt-channel--slice {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  color: var(--crt-amber);
+  opacity: 0;
+  clip-path: inset(28% 0 58% 0);
+  animation: crtSliceBurst 6.4s steps(1, end) infinite;
+}
+
+.crt-channel--slice em { color: var(--crt-amber); }
+.crt-channel--slice .underline-word::after { border-top-color: var(--crt-amber); }
+
+/* Molten rim meniscus canvas that traces a delicate cyan/amber edge around the liquid opening */
+.title-liquid-rim {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 3;
+  pointer-events: none;
+}
+
+/* Click / tap CRT degauss splash ripple */
+.title-degauss-ring {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid var(--crt-cyan);
+  box-shadow:
+    0 0 12px rgba(127, 255, 228, 0.6),
+    inset 0 0 8px rgba(242, 193, 78, 0.45);
+  transform: translate(-50%, -50%) scale(0.2);
+  pointer-events: none;
+  z-index: 4;
+  opacity: 0;
+  animation: rippleExpand 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Non-intrusive mono micro-stamp cue beside the title */
+.title-melt-hint {
+  position: absolute;
+  top: -8px;
+  right: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px dashed rgba(23, 32, 25, 0.38);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: lowercase;
+  transform: rotate(1.6deg);
+  pointer-events: none;
+  transition: opacity 0.45s ease, transform 0.45s ease;
+  box-shadow: 2px 2px 0 rgba(23, 32, 25, 0.08);
+}
+
+.title-melt-hint::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--terracotta);
+  box-shadow: 0 0 0 2px rgba(184, 93, 69, 0.22);
+}
+
+.title-reveal-stage.has-interacted .title-melt-hint {
+  opacity: 0;
+  transform: translateY(-6px) rotate(3deg);
+}
+
+/* Ensure tagline stays strictly crisp, readable, above any overlap margin */
+.landing-hero h1 .tagline-punchline {
+  position: relative;
+  z-index: 2;
+  margin-top: 18px;
+}
+
+/* Disable CRT animated wobble when calm mode is active */
+html[data-fx-calm="on"] .title-crt-layer::before,
+html[data-fx-calm="on"] .crt-channel--cyan,
+html[data-fx-calm="on"] .crt-channel--terra,
+html[data-fx-calm="on"] .crt-channel--main,
+html[data-fx-calm="on"] .crt-channel--slice {
+  animation: none !important;
+}
+
+html[data-fx-calm="on"] .crt-channel--slice {
+  opacity: 0;
+}
+
+@media (max-width: 720px) {
+  .title-reveal-stage {
+    margin: -10px -10px -4px -10px;
+    padding: 10px 10px 8px 10px;
+  }
+  .title-crt-layer {
+    padding: 10px 10px 8px 10px;
+  }
+  .title-melt-hint {
+    top: -18px;
+    right: 4px;
+    font-size: 8.5px;
+  }
+}
+
+@media (pointer: coarse) {
+  .title-reveal-stage {
+    cursor: pointer;
+  }
+}

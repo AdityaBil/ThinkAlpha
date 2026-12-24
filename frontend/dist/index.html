@@ -6,10 +6,12 @@
     <meta name="theme-color" content="#f6f7f4" />
     <meta name="description" content="Point-in-time financial research with evidence attached." />
     <title>ThinkAlpha — Research workspace</title>
-    <script type="module" crossorigin src="/assets/index-DUercX5u.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-BlOznHj-.css">
+    <script type="module" crossorigin src="/assets/index-BhGtpTZF.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-U9WZl4ZR.css">
   </head>
   <body>
+    <div id="desk-fx-layer" class="desk-fx-layer" aria-hidden="true"></div>
+    <svg class="fx-svg-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs></defs></svg>
     <div class="app-shell">
       <header class="topbar">
         <a class="brand" href="#home" aria-label="ThinkAlpha home"><span class="brand-mark">T</span><span>ThinkAlpha</span><small>research workspace</small></a>
@@ -26,6 +28,20 @@
       </header>
 
       <main class="main-shell">
+        <div class="wireframe-stage-card wireframe-stage-card--wide" aria-label="Interactive wireframe candlestick tape animation">
+          <canvas id="hero-wireframe-canvas"></canvas>
+          <div class="wireframe-stage-hud" aria-hidden="true">
+            <div class="wireframe-hud-row">
+              <span><span class="wireframe-hud-dot"></span>WIREFRAME / CANDLESTICK TAPE</span>
+              <span>PLOT-01 · PIT STREAM</span>
+            </div>
+            <div class="wireframe-hud-row">
+              <span>SYNTHETIC AMBIENT FEED · HOVER TO BEND</span>
+              <span>3D HORIZON + OHLC</span>
+            </div>
+          </div>
+        </div>
+
         <section class="landing-hero" id="home">
           <div class="landing-copy">
             <div class="landing-kicker"><span class="sticker-chip">✦ no hype, just context</span><span>point-in-time research</span></div>
@@ -42,8 +58,69 @@
           </div>
         </section>
 
+        <section class="zine-bridge" aria-label="How ThinkAlpha works">
+          <div class="torn-edge torn-edge--top" aria-hidden="true"></div>
+          <div class="zine-bridge-inner">
+            <div class="zine-bridge-strip">
+              <div class="zine-bridge-tags">
+                <span class="archival-tag archival-tag--yellow">EXHIBIT A</span>
+                <span class="archival-tag">POINT-IN-TIME ARCHIVE</span>
+                <span class="archival-tag archival-tag--mint">READOUT / NO HYPE</span>
+              </div>
+              <div class="zine-barcode-wrap fx-optic-surface" aria-hidden="true">
+                <span>ISS. 02 · PIT</span>
+                <span class="zine-barcode"></span>
+              </div>
+            </div>
+            <div class="zine-bridge-grid">
+              <div class="onboarding-strip">
+                <article class="onboard-card">
+                  <div class="onboard-head">
+                    <span class="onboard-num">STEP 01</span>
+                    <svg class="onboard-icon" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                      <rect x="4" y="6" width="24" height="20" rx="2" fill="#eef1eb" />
+                      <line x1="4" y1="12" x2="28" y2="12" />
+                      <line x1="10" y1="4" x2="10" y2="9" />
+                      <line x1="22" y1="4" x2="22" y2="9" />
+                      <rect x="9" y="16" width="6" height="5" fill="#e8c95e" />
+                    </svg>
+                  </div>
+                  <h3>Pick a company &amp; cutoff date</h3>
+                  <p>Choose a ticker and a strict “as of” date so the AI only reads facts known on that day.</p>
+                </article>
+                <article class="onboard-card">
+                  <div class="onboard-head">
+                    <span class="onboard-num">STEP 02</span>
+                    <svg class="onboard-icon" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                      <path d="M7 5 H19 L25 11 V27 H7 Z" fill="#eef1eb" />
+                      <path d="M19 5 V11 H25" />
+                      <circle cx="15" cy="18" r="4" fill="#d8e5d9" />
+                      <line x1="18" y1="21" x2="22" y2="25" stroke-width="2" />
+                    </svg>
+                  </div>
+                  <h3>Search real point-in-time filings</h3>
+                  <p>Hybrid search pulls relevant 10-K / 10-Q passages with exact quotes and dates attached.</p>
+                </article>
+                <article class="onboard-card">
+                  <div class="onboard-head">
+                    <span class="onboard-num">STEP 03</span>
+                    <svg class="onboard-icon" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                      <path d="M5 24 L11 18 L16 21 L24 10 L27 12" stroke="#557261" stroke-width="2" />
+                      <circle cx="24" cy="10" r="3" fill="#e8c95e" />
+                      <line x1="5" y1="26" x2="27" y2="26" stroke-dasharray="2 2" />
+                    </svg>
+                  </div>
+                  <h3>Inspect evidence-backed signals</h3>
+                  <p>Review clear long/short ideas, confidence checks, and real historical validation side by side.</p>
+                </article>
+              </div>
+            </div>
+          </div>
+          <div class="torn-edge torn-edge--bottom" aria-hidden="true"></div>
+        </section>
+
         <section class="workspace-grid" id="workspace">
-          <aside class="query-panel">
+          <aside class="query-panel" data-wire-draw>
             <div class="panel-heading"><span class="step-number">01</span><div><h2>Ask a question</h2><p>Start with a company and a testable idea.</p></div></div>
             <form id="research-form" class="research-form">
               <label class="field"><span>Company ticker</span><input id="research-ticker" name="ticker" type="text" placeholder="AAPL" value="AAPL" maxlength="16" required /></label>
@@ -69,6 +146,7 @@
                 </div>
                 <p id="ingest-toast-subtext">Preparing request…</p>
                 <div class="progress-track"><div class="progress-fill" id="ingest-toast-bar" style="width:0%"></div></div>
+                <div class="pipeline-plotter" id="ingest-plotter" aria-hidden="true"></div>
               </div>
               <button class="banner-dismiss" id="btn-dismiss-ingest-toast" type="button" aria-label="Dismiss notification">×</button>
             </div>
@@ -77,19 +155,20 @@
               <div class="run-status-body">
                 <strong id="tracker-status-label">Preparing research</strong>
                 <p id="tracker-subtext">Collecting point-in-time evidence…</p>
+                <div class="pipeline-plotter" id="research-plotter" aria-hidden="true"></div>
               </div>
               <button class="banner-dismiss" id="btn-dismiss-tracker" type="button" aria-label="Dismiss error" hidden>×</button>
             </div>
             <section class="view active" id="view-overview" data-view-panel="overview">
               <div class="view-heading"><div><p class="eyebrow">Research readout</p><h2 id="research-heading">AAPL research</h2></div><div class="readout-meta"><span class="mode-badge sample" id="readout-mode-badge">Sample preview</span><span class="meta-divider">·</span><span id="report-meta-date">As of 2024-08-01</span><span class="meta-divider">·</span><span id="report-meta-ticker">AAPL</span></div></div>
-              <article class="thesis-card"><div class="thesis-main"><p class="section-label">Working thesis</p><h3 id="thesis-title">Services margin durability vs supply concentration</h3><p id="thesis-summary">Load a research question to see the evidence-backed conclusion.</p></div><div class="confidence-block"><span class="section-label">Signal confidence</span><strong id="avg-confidence-val">—</strong><span id="confidence-context">Awaiting research</span></div></article>
-              <div class="summary-grid"><div class="summary-item"><span>Findings</span><strong id="findings-count">—</strong></div><div class="summary-item"><span>Signals</span><strong id="signals-generated-count">—</strong></div><div class="summary-item"><span>Management tone</span><strong id="management-tone-val">—</strong></div></div>
-              <div class="overview-grid"><article class="paper-card"><div class="section-heading"><div><p class="eyebrow">The readout</p><h3>What the documents say</h3></div><span class="source-note" id="source-note">Evidence-backed</span></div><div class="report-copy" id="report-markdown-container"></div></article><aside class="side-stack"><section class="paper-card findings-card"><div class="section-heading"><div><p class="eyebrow">Key points</p><h3>What matters</h3></div></div><div id="findings-list" class="findings-list"></div></section><details class="advanced-card"><summary>Show reasoning trail</summary><div class="advanced-body"><div class="trail-meta"><span><b id="trail-steps-count">0</b> steps</span><span><b id="trail-tokens-count">0</b> tokens</span></div><div id="timeline-container" class="timeline-container"></div></div></details></aside></div>
+              <article class="thesis-card" data-wire-draw><div class="thesis-main"><p class="section-label">Working thesis</p><h3 id="thesis-title">Services margin durability vs supply concentration</h3><p id="thesis-summary">Load a research question to see the evidence-backed conclusion.</p></div><div class="confidence-block"><span class="section-label">Signal confidence</span><div class="confidence-gauge-slot" id="confidence-gauge-slot"></div><strong id="avg-confidence-val">—</strong><span id="confidence-context">Awaiting research</span></div></article>
+              <div class="summary-grid"><div class="summary-item"><span>Findings</span><strong id="findings-count">—</strong></div><div class="summary-item"><span>Signals</span><strong id="signals-generated-count">—</strong></div><div class="summary-item"><span>Management tone</span><strong id="management-tone-val">—</strong><div id="tone-meter-slot" style="width:100%"></div></div></div>
+              <div class="overview-grid"><article class="paper-card" data-wire-draw><div class="section-heading"><div><p class="eyebrow">The readout</p><h3>What the documents say</h3></div><span class="source-note" id="source-note">Evidence-backed</span></div><div class="report-copy" id="report-markdown-container"></div></article><aside class="side-stack"><section class="paper-card findings-card" data-wire-draw><div class="section-heading"><div><p class="eyebrow">Key points</p><h3>What matters</h3></div></div><div id="findings-list" class="findings-list"></div></section><details class="advanced-card"><summary>Show reasoning trail</summary><div class="advanced-body"><div class="trail-meta"><span><b id="trail-steps-count">0</b> steps</span><span><b id="trail-tokens-count">0</b> tokens</span></div><div id="timeline-container" class="timeline-container"></div></div></details></aside></div>
             </section>
 
-            <section class="view" id="view-signals" data-view-panel="signals" hidden><div class="view-heading"><div><p class="eyebrow">Actionable hypotheses</p><h2>Signals</h2></div><p class="view-description" id="signal-summary">Each signal keeps its evidence attached.</p></div><div class="signal-controls"><label>Show <select id="filter-direction"><option value="ALL">all directions</option><option value="LONG">long only</option><option value="SHORT">short only</option><option value="NEUTRAL">neutral only</option></select></label><label>Minimum confidence <input id="filter-confidence" type="range" min="0" max="100" value="0" /><span id="filter-confidence-val">0%</span></label></div><div id="signals-grid" class="signals-list"></div></section>
+            <section class="view" id="view-signals" data-view-panel="signals" hidden><div class="view-heading"><div><p class="eyebrow">Actionable hypotheses</p><h2>Signals</h2></div><p class="view-description" id="signal-summary">Each signal keeps its evidence attached.</p></div><div class="signal-controls"><label>Show <select id="filter-direction"><option value="ALL">all directions</option><option value="LONG">long only</option><option value="SHORT">short only</option><option value="NEUTRAL">neutral only</option></select></label><label>Minimum confidence <input id="filter-confidence" type="range" min="0" max="100" value="0" /><span id="filter-confidence-val">0%</span></label></div><div id="signal-legend" class="signal-legend"></div><div id="signals-grid" class="signals-list"></div></section>
 
-            <section class="view" id="view-validation" data-view-panel="validation" hidden><div class="view-heading"><div><p class="eyebrow">Reality check</p><h2>Validation</h2></div><p class="view-description">Historical results are only useful when the sample is large enough.</p></div><div class="validation-banner" id="validation-status"><span class="validation-icon">i</span><div><strong id="validation-title">Waiting for results</strong><p id="validation-copy">Run research to see the validation context.</p></div></div><div class="validation-metrics"><div class="validation-metric"><span>Hit rate</span><strong id="metric-hit-rate">—</strong><small id="metric-hit-sub">—</small></div><div class="validation-metric"><span>Mean excess return</span><strong id="metric-mean-excess">—</strong><small>vs benchmark</small></div><div class="validation-metric"><span>Information coefficient</span><strong id="metric-ic">—</strong><small>confidence vs outcome</small></div><div class="validation-metric"><span>Sharpe ratio</span><strong id="metric-sharpe">—</strong><small>risk-adjusted comparison</small></div></div><div class="validation-grid"><section class="paper-card"><div class="section-heading"><div><p class="eyebrow">Confidence check</p><h3>Does confidence help?</h3></div></div><div id="calibration-chart-container" class="calibration-list"></div></section><section class="paper-card"><div class="section-heading"><div><p class="eyebrow">Trade by trade</p><h3>Outcomes</h3></div></div><div id="outcomes-list" class="outcomes-list"></div></section></div></section>
+            <section class="view" id="view-validation" data-view-panel="validation" hidden><div class="view-heading"><div class="validation-heading-row"><div><p class="eyebrow">Reality check</p><h2>Validation</h2><p class="view-description" style="margin-top:6px">Historical results are only useful when the sample is large enough.</p></div><div class="validation-wireframe-slot" aria-label="Sample readiness wireframe globe"><canvas id="validation-wireframe-canvas"></canvas><span class="validation-wireframe-tag" id="validation-wireframe-tag">0/30 READY</span></div></div></div><div class="validation-banner" id="validation-status" data-wire-draw><span class="validation-icon">i</span><div style="flex:1;min-width:0"><strong id="validation-title">Waiting for results</strong><p id="validation-copy">Run research to see the validation context.</p><div id="sample-size-gauge-slot"></div></div></div><div class="validation-metrics"><div class="validation-metric"><span>Hit rate</span><strong id="metric-hit-rate">—</strong><small id="metric-hit-sub">—</small></div><div class="validation-metric"><span>Mean excess return</span><strong id="metric-mean-excess">—</strong><small>vs benchmark</small></div><div class="validation-metric"><span>Information coefficient</span><strong id="metric-ic">—</strong><small>confidence vs outcome</small></div><div class="validation-metric"><span>Sharpe ratio</span><strong id="metric-sharpe">—</strong><small>risk-adjusted comparison</small></div></div><div class="validation-grid"><section class="paper-card"><div class="section-heading"><div><p class="eyebrow">Confidence check</p><h3>Does confidence help?</h3></div></div><div id="calibration-chart-container" class="calibration-list"></div></section><section class="paper-card"><div class="section-heading"><div><p class="eyebrow">Trade by trade</p><h3>Outcomes</h3></div></div><div id="outcomes-list" class="outcomes-list"></div></section></div></section>
           </div>
         </section>
       </main>
