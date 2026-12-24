@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +61,7 @@ class AlphaPipeline:
     calibrator: ConfidenceCalibrator
     time_series_model: Any | None = None
     fusion_net: Any | None = None
+    corpus_store: Any | None = None
 
     @classmethod
     def build(cls, settings: Settings | None = None) -> AlphaPipeline:
@@ -96,11 +98,91 @@ class AlphaPipeline:
                 return self.retriever.bm25.add(chunks)
         return 0
 
-    def index(self, docs: list[RawDocument], build_graph: bool = True) -> IndexStats:
+    def hydrate_local_corpus(self) -> tuple[int, int, int]:
+        """Restore persisted local chunks (with embeddings) and graph triples on startup."""
+        if self.corpus_store is None:
+            return 0, 0, 0
+        chunks = self.corpus_store.load_chunks()
+        if chunks:
+            if hasattr(self.vector_store, "load_chunks"):
+                self.vector_store.load_chunks(chunks)
+            else:
+                self.vector_store.upsert(chunks)
+            self.retriever.bm25.add(chunks)
+        nodes, edges = self.corpus_store.load_graph()
+        n_nodes = self.graph.upsert_nodes(nodes) if nodes else 0
+        n_edges = self.graph.upsert_edges(edges) if edges else 0
+        return len(chunks), n_nodes, n_edges
+
+    def _emit_progress(
+        self,
+        progress_cb: Callable[..., None] | None,
+        stage: str,
+        current: int = 0,
+        total: int = 0,
+        message: str = "",
+    ) -> None:
+        if progress_cb is not None:
+            progress_cb(stage=stage, current=current, total=total, message=message)
+
+    def index(
+        self,
+        docs: list[RawDocument],
+        build_graph: bool = True,
+        *,
+        progress_cb: Callable[..., None] | None = None,
+    ) -> IndexStats:
+        self._emit_progress(
+            progress_cb,
+            stage="chunking",
+            current=0,
+            total=len(docs),
+            message=f"Parsing and chunking {len(docs)} document{'s' if len(docs) != 1 else ''}…",
+        )
         chunks = self.preprocessor.run(docs)
         company = next((d.meta.company_name for d in docs if d.meta.company_name), None)
-        stats = self.knowledge.build(chunks, company=company, build_graph=build_graph)
+
+        def _on_embed(done: int, total: int) -> None:
+            self._emit_progress(
+                progress_cb,
+                stage="embedding",
+                current=done,
+                total=total,
+                message=f"Generating embeddings ({done}/{total} chunks)…",
+            )
+
+        def _on_graph(done: int, total: int) -> None:
+            self._emit_progress(
+                progress_cb,
+                stage="graph",
+                current=done,
+                total=total,
+                message=f"Extracting relationships ({done}/{total} sections)…",
+            )
+
+        self._emit_progress(
+            progress_cb,
+            stage="embedding",
+            current=0,
+            total=len(chunks),
+            message=f"Generating embeddings for {len(chunks)} chunks…",
+        )
+        stats = self.knowledge.build(
+            chunks,
+            company=company,
+            build_graph=build_graph,
+            embed_progress_cb=_on_embed,
+            graph_progress_cb=_on_graph if build_graph else None,
+        )
         self.retriever.bm25.add(chunks)
+        if self.corpus_store is not None:
+            try:
+                self.corpus_store.save_chunks(chunks)
+                if build_graph and hasattr(self.graph, "all_nodes") and hasattr(self.graph, "all_edges"):
+                    self.corpus_store.save_graph(self.graph.all_nodes(), self.graph.all_edges())
+            except Exception as exc:
+                log_event(logger, logging.WARNING, "local_corpus_persist_failed", error=str(exc))
+                stats.warnings.append(f"Indexed in memory, but failed to persist to disk: {exc}")
         return stats
 
     def ingest_sec(
@@ -110,21 +192,75 @@ class AlphaPipeline:
         forms: tuple[str, ...] = ("10-K", "10-Q"),
         limit: int = 4,
         build_graph: bool = True,
+        *,
+        skip_existing: bool = False,
+        progress_cb: Callable[..., None] | None = None,
     ) -> IndexStats:
         parser = SECFilingParser()
         docs: list[RawDocument] = []
+        skipped_docs = 0
+        existing_acc: set[str] = set()
+        if skip_existing and hasattr(self.vector_store, "indexed_accessions"):
+            existing_acc = self.vector_store.indexed_accessions(ticker=ticker)
+
+        self._emit_progress(
+            progress_cb,
+            stage="listing",
+            current=0,
+            total=limit,
+            message=f"Fetching SEC filing list for {ticker or cik}…",
+        )
         with SECClient(self.settings) as client:
-            for descriptor in client.list_filings(cik, forms=forms, limit=limit):
+            descriptors = client.list_filings(cik, forms=forms, limit=limit)
+            total_desc = len(descriptors)
+            for idx, descriptor in enumerate(descriptors, start=1):
+                acc = descriptor.get("accession")
+                label = f"{descriptor.get('form', 'filing')} ({descriptor.get('filing_date', '')})"
+                if skip_existing and acc and acc in existing_acc:
+                    skipped_docs += 1
+                    self._emit_progress(
+                        progress_cb,
+                        stage="downloading",
+                        current=idx,
+                        total=total_desc,
+                        message=f"Skipping already-indexed {label} ({idx}/{total_desc})…",
+                    )
+                    continue
+                self._emit_progress(
+                    progress_cb,
+                    stage="downloading",
+                    current=idx - 1,
+                    total=total_desc,
+                    message=f"Downloading {label} ({idx}/{total_desc}) from SEC EDGAR…",
+                )
                 html = client.fetch(descriptor["url"])
                 if ticker:
                     descriptor["ticker"] = ticker
                 docs.append(parser.parse(html, **descriptor))
-        return self.index(docs, build_graph=build_graph)
+                self._emit_progress(
+                    progress_cb,
+                    stage="downloading",
+                    current=idx,
+                    total=total_desc,
+                    message=f"Downloaded {label} ({idx}/{total_desc})",
+                )
+
+        if not docs:
+            return IndexStats(skipped_docs=skipped_docs)
+
+        stats = self.index(docs, build_graph=build_graph, progress_cb=progress_cb)
+        stats.skipped_docs = skipped_docs
+        return stats
 
     # -- research ----------------------------------------------------------
 
     def research(
-        self, question: str, ticker: str | None = None, as_of: datetime | None = None
+        self,
+        question: str,
+        ticker: str | None = None,
+        as_of: datetime | None = None,
+        *,
+        progress_cb: Callable[..., None] | None = None,
     ) -> ResearchOutput:
         as_of = to_utc(as_of) if as_of else utcnow()
         toolbox = ToolBox(
@@ -133,8 +269,15 @@ class AlphaPipeline:
             )
         )
         agent = ResearchAgent(self.retriever, toolbox, self.llm, self.settings)
-        state = agent.run(question, ticker, as_of)
+        state = agent.run(question, ticker, as_of, progress_cb=progress_cb)
 
+        self._emit_progress(
+            progress_cb,
+            stage="analysing",
+            current=0,
+            total=1,
+            message=f"Extracting structured findings from {len(state.evidence)} evidence chunks…",
+        )
         analysis = FinancialAnalyser(self.llm).analyse(state)
 
         # Ensembling quantitative signal generation if configured
@@ -190,11 +333,25 @@ class AlphaPipeline:
                         reason=f"Insufficient history or model error: {exc}",
                     )
 
+        self._emit_progress(
+            progress_cb,
+            stage="signals",
+            current=0,
+            total=1,
+            message=f"Generating signals from {len(analysis.findings)} findings…",
+        )
         signals = AlphaGenerator(self.llm, self.settings).generate(
             analysis, state, quant_signals=quant_signals if quant_signals else None
         )
         signals = [self.calibrator.apply(s) for s in signals]
 
+        self._emit_progress(
+            progress_cb,
+            stage="writing",
+            current=0,
+            total=1,
+            message="Writing research memorandum…",
+        )
         return ReportWriter(self.llm).write(state, analysis, signals)
 
     def two_tower_research(

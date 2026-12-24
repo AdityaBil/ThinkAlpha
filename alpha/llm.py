@@ -398,9 +398,86 @@ def _l2_normalize(vec: list[float]) -> list[float]:
     return [v / norm for v in vec]
 
 
+_GEMINI_MODEL_COOLDOWNS_DEFAULT = {
+    "not_found": 3600.0,
+    "zero_quota": 1800.0,
+    "rate_limit": 45.0,
+    "server_error": 90.0,
+    "timeout": 60.0,
+}
+
+
 def _is_not_found_error(exc: Exception, openai_mod: Any) -> bool:
     not_found_cls = getattr(openai_mod, "NotFoundError", None)
-    return isinstance(not_found_cls, type) and isinstance(exc, not_found_cls)
+    if isinstance(not_found_cls, type) and isinstance(exc, not_found_cls):
+        return True
+    msg = str(exc).lower()
+    return "error code: 404" in msg or "not found" in msg and "model" in msg
+
+
+def _is_server_or_timeout_error(exc: Exception, openai_mod: Any) -> bool:
+    for cls_name in ("InternalServerError", "APITimeoutError", "APIConnectionError"):
+        cls = getattr(openai_mod, cls_name, None)
+        if isinstance(cls, type) and isinstance(exc, cls):
+            return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "error code: 503",
+            "error code: 500",
+            "error code: 502",
+            "error code: 504",
+            "unavailable",
+            "overloaded",
+            "high demand",
+            "timed out",
+        )
+    )
+
+
+def _is_rate_limit_error(exc: Exception, openai_mod: Any) -> bool:
+    rl_cls = getattr(openai_mod, "RateLimitError", None)
+    if isinstance(rl_cls, type) and isinstance(exc, rl_cls):
+        return True
+    msg = str(exc).lower()
+    return "error code: 429" in msg or "rate limit" in msg or "quota exceeded" in msg
+
+
+def _cooldown_reason_and_seconds(exc: Exception, openai_mod: Any) -> tuple[str, float] | None:
+    if _is_not_found_error(exc, openai_mod):
+        return "not_found", _GEMINI_MODEL_COOLDOWNS_DEFAULT["not_found"]
+    if _is_zero_quota_error(exc):
+        return "zero_quota", _GEMINI_MODEL_COOLDOWNS_DEFAULT["zero_quota"]
+    if _is_rate_limit_error(exc, openai_mod):
+        hinted = _extract_retry_after_seconds(exc) or _GEMINI_MODEL_COOLDOWNS_DEFAULT["rate_limit"]
+        return "rate_limit", min(max(hinted, 30.0), 300.0)
+    if _is_server_or_timeout_error(exc, openai_mod):
+        name = type(exc).__name__.lower()
+        if "timeout" in name or "timed out" in str(exc).lower():
+            return "timeout", _GEMINI_MODEL_COOLDOWNS_DEFAULT["timeout"]
+        return "server_error", _GEMINI_MODEL_COOLDOWNS_DEFAULT["server_error"]
+    return None
+
+
+def format_provider_error(exc: Exception) -> str:
+    """Turn raw SDK exceptions into clear, actionable user-facing messages."""
+    name = type(exc).__name__
+    msg = str(exc)
+    low = msg.lower()
+    if name in ("AuthenticationError", "PermissionDeniedError") or "api key not valid" in low or "error code: 401" in low or "error code: 403" in low:
+        return "LLM API authentication failed. Verify ALPHA_GEMINI_API_KEY (or your configured provider key) on the server."
+    if "error code: 503" in low or "overloaded" in low or "high demand" in low or name == "InternalServerError":
+        return "Upstream AI model is temporarily overloaded (HTTP 503). Automatic fallback models were also busy—please retry in a few seconds."
+    if "limit: 0" in low:
+        return "Configured AI model has zero quota on this API key (HTTP 429 limit: 0). Switch ALPHA_LLM_MODEL to an active model or check billing/quota."
+    if "error code: 429" in low or "quota" in low or "rate limit" in low or name == "RateLimitError":
+        return "Upstream AI rate limit reached (HTTP 429). Please wait a short moment and retry."
+    if name == "APITimeoutError" or "timed out" in low:
+        return "Upstream AI request timed out. Please retry or narrow the question."
+    if name == "NotFoundError" or "error code: 404" in low:
+        return f"Configured AI model was not found (HTTP 404): {msg[:240]}"
+    return f"{name}: {msg[:300]}"
 
 
 def _discover_gemini_models(client: Any, *, kind: str) -> list[str]:
@@ -425,6 +502,12 @@ def _discover_gemini_models(client: Any, *, kind: str) -> list[str]:
         "aqa",
         "bison",
         "gecko",
+        "live",
+        "deep-research",
+        "gemma",
+        "learnlm",
+        "nano",
+        "thinking",
     )
     ranked: list[tuple[int, str]] = []
     seen: set[str] = set()
@@ -475,33 +558,73 @@ def _call_openai_with_gemini_fallback(
     max_retries: int,
     abort_if_retry_after_gt: float | None = None,
     max_total_wait: float | None = None,
-    max_fallback_attempts: int = 5,
+    max_fallback_attempts: int = 6,
+    max_total_seconds: float | None = None,
+    cooldowns: dict[str, float] | None = None,
+    discover_fn: Callable[[], list[str]] | None = None,
 ) -> tuple[_T, str]:
-    """Invoke OpenAI-compatible call, falling back across active Gemini models on 404/limit-0."""
+    """Invoke OpenAI-compatible call, falling back across active Gemini models on 404/429/5xx/timeout."""
     import openai
 
-    def _invoke(model_name: str) -> _T:
+    deadline = (time.monotonic() + max_total_seconds) if max_total_seconds is not None else None
+    now = time.monotonic()
+
+    def _invoke(model_name: str, *, retries_override: int | None = None, wait_override: float | None = None) -> _T:
         return _retry_openai_call(
             lambda: call_for_model(model_name),
             provider=provider,
             model=model_name,
-            max_retries=max_retries,
+            max_retries=max_retries if retries_override is None else retries_override,
             abort_if_retry_after_gt=abort_if_retry_after_gt,
-            max_total_wait=max_total_wait,
+            max_total_wait=wait_override if wait_override is not None else max_total_wait,
         )
 
     def _should_fallback(exc: Exception) -> bool:
-        return provider == "gemini" and (_is_not_found_error(exc, openai) or _is_zero_quota_error(exc))
+        if provider != "gemini":
+            return False
+        if _is_not_found_error(exc, openai) or _is_zero_quota_error(exc):
+            return True
+        if kind == "llm" and (_is_server_or_timeout_error(exc, openai) or _is_rate_limit_error(exc, openai)):
+            return True
+        return False
+
+    def _record_cooldown(model_name: str, exc: Exception) -> None:
+        if cooldowns is None or provider != "gemini":
+            return
+        info = _cooldown_reason_and_seconds(exc, openai)
+        if info is not None:
+            reason, secs = info
+            cooldowns[model_name] = time.monotonic() + secs
+            log_event(
+                logger,
+                logging.INFO,
+                "gemini_model_cooldown",
+                kind=kind,
+                model=model_name,
+                reason=reason,
+                cooldown_seconds=round(secs, 1),
+            )
+
+    # For Gemini LLM calls, fail over immediately to healthy alternatives instead of
+    # stalling ~35-100s retrying an overloaded/retired model.
+    fast_retries = 0 if (provider == "gemini" and kind == "llm") else None
+    fast_wait = 0.0 if (provider == "gemini" and kind == "llm") else None
 
     try:
-        return _invoke(initial_model), initial_model
+        return (
+            _invoke(initial_model, retries_override=fast_retries, wait_override=fast_wait),
+            initial_model,
+        )
     except Exception as exc:
         if not _should_fallback(exc):
             raise
+        _record_cooldown(initial_model, exc)
         last_exc: Exception = exc
 
     tried: set[str] = {initial_model}
-    discovered = _discover_gemini_models(client, kind=kind)
+    discovered = (
+        discover_fn() if discover_fn is not None else _discover_gemini_models(client, kind=kind)
+    )
     candidates: list[str] = []
     if discovered:
         for m in fallback_models:
@@ -514,13 +637,30 @@ def _call_openai_with_gemini_fallback(
         if m not in tried and m not in candidates:
             candidates.append(m)
 
+    # Prefer non-cooled models first, keeping cooled models as last resort.
+    if cooldowns:
+        active = [m for m in candidates if cooldowns.get(m, 0.0) <= now]
+        cooled = [m for m in candidates if cooldowns.get(m, 0.0) > now]
+        candidates = active + cooled
+
     for candidate in candidates[:max_fallback_attempts]:
+        if deadline is not None and time.monotonic() >= deadline:
+            log_event(
+                logger,
+                logging.WARNING,
+                "gemini_fallback_deadline_reached",
+                kind=kind,
+                previous_model=initial_model,
+                tried=len(tried),
+            )
+            break
         tried.add(candidate)
         try:
-            result = _invoke(candidate)
+            result = _invoke(candidate, retries_override=fast_retries, wait_override=fast_wait)
         except Exception as fallback_exc:
             if not _should_fallback(fallback_exc):
                 raise
+            _record_cooldown(candidate, fallback_exc)
             last_exc = fallback_exc
             continue
         log_event(
@@ -542,9 +682,28 @@ class OpenAILLM:
         timeout = getattr(settings, "llm_timeout_seconds", 30.0)
         provider, api_key, base_url, model = _resolve_openai_llm_params(settings)
         self._provider = provider
+        self._configured_model = model
         self._model = model
         self._client = _build_openai_client(api_key, base_url=base_url, timeout=timeout)
         self._max_retries = getattr(settings, "llm_max_retries", 3)
+        self._cooldowns: dict[str, float] = {}
+        self._discovered_models: list[str] | None = None
+        self._discovered_at: float = 0.0
+
+    @property
+    def active_model(self) -> str:
+        return self._model
+
+    @property
+    def configured_model(self) -> str:
+        return self._configured_model
+
+    def _get_discovered_models(self) -> list[str]:
+        now = time.monotonic()
+        if self._discovered_models is None or (now - self._discovered_at) > 600.0:
+            self._discovered_models = _discover_gemini_models(self._client, kind="llm")
+            self._discovered_at = now
+        return self._discovered_models
 
     def complete(
         self,
@@ -582,9 +741,15 @@ class OpenAILLM:
             kind="llm",
             max_retries=self._max_retries,
             max_total_wait=35.0 if self._provider == "gemini" else None,
+            max_total_seconds=45.0 if self._provider == "gemini" else None,
+            cooldowns=self._cooldowns if self._provider == "gemini" else None,
+            discover_fn=self._get_discovered_models if self._provider == "gemini" else None,
         )
         self._model = active_model
-        choice = resp.choices[0].message
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            raise RuntimeError(f"LLM ({self._provider}/{self._model}) returned empty choices")
+        choice = choices[0].message
         calls = []
         if getattr(choice, "tool_calls", None):
             for tc in choice.tool_calls:
@@ -775,12 +940,19 @@ class VoyageEmbedder:
 class OpenAIEmbedder:
     def __init__(self, settings: Settings) -> None:
         provider, api_key, base_url, model, batch_size = _resolve_openai_embedding_params(settings)
+        timeout = getattr(settings, "llm_timeout_seconds", 30.0)
         self._provider = provider
-        self._client = _build_openai_client(api_key, base_url=base_url)
+        self._configured_model = model
+        self._client = _build_openai_client(api_key, base_url=base_url, timeout=timeout)
         self._model = model
         self._batch_size = batch_size
         self._max_retries = getattr(settings, "llm_max_retries", 3)
+        self._cooldowns: dict[str, float] = {}
         self.dim = settings.embedding_dim
+
+    @property
+    def active_model(self) -> str:
+        return self._model
 
     def _embed_batch(self, batch: list[str], *, model: str | None = None) -> Any:
         target_model = model or self._model
@@ -800,7 +972,10 @@ class OpenAIEmbedder:
             client=self._client,
             kind="embedding",
             max_retries=1 if bulk_gemini else self._max_retries,
-            abort_if_retry_after_gt=10.0 if bulk_gemini else None,
+            abort_if_retry_after_gt=8.0 if bulk_gemini else None,
+            max_total_wait=12.0 if bulk_gemini else None,
+            max_total_seconds=25.0 if bulk_gemini else 35.0 if self._provider == "gemini" else None,
+            cooldowns=self._cooldowns if self._provider == "gemini" else None,
         )
         self._model = active_model
         return res

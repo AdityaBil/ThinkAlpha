@@ -12,8 +12,9 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Callable
 
-from alpha.llm import LLM, ProviderUnavailableError, get_llm
+from alpha.llm import LLM, ProviderUnavailableError, format_provider_error, get_llm
 from alpha.schemas import (
     Chunk,
     ExtractionResult,
@@ -78,6 +79,9 @@ def is_extraction_worthy(chunk: Chunk) -> bool:
 class RelationExtractor:
     def __init__(self, llm: LLM | None = None) -> None:
         self.llm = llm or get_llm()
+        self.last_warning: str | None = None
+        self.last_completed_calls: int = 0
+        self.last_skipped_calls: int = 0
 
     def extract(self, chunk: Chunk, company: str | None = None) -> ExtractionResult:
         prompt = PROMPT.format(
@@ -120,9 +124,13 @@ class RelationExtractor:
         self,
         chunks: list[Chunk],
         company: str | None = None,
-        max_calls: int = 15,
-        max_seconds: float | None = 35.0,
+        max_calls: int = 8,
+        max_seconds: float | None = 25.0,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> ExtractionResult:
+        self.last_warning = None
+        self.last_completed_calls = 0
+        self.last_skipped_calls = 0
         candidates = [c for c in chunks if is_extraction_worthy(c)]
         candidates.sort(
             key=lambda c: (-len(_SIGNAL_TERMS.findall(c.text)), c.meta.position),
@@ -133,6 +141,10 @@ class RelationExtractor:
         deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
         for idx, chunk in enumerate(selected):
             if deadline is not None and idx > 0 and time.monotonic() >= deadline:
+                self.last_skipped_calls = len(selected) - idx
+                self.last_warning = (
+                    f"Graph extraction paused after {idx}/{len(selected)} sections (time budget reached)."
+                )
                 log_event(
                     logger,
                     logging.WARNING,
@@ -148,6 +160,11 @@ class RelationExtractor:
             except Exception as exc:
                 if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
                     raise
+                self.last_skipped_calls = len(selected) - idx
+                self.last_warning = (
+                    f"Graph extraction stopped after {idx}/{len(selected)} sections: "
+                    f"{format_provider_error(exc)}"
+                )
                 log_event(
                     logger,
                     logging.WARNING,
@@ -157,9 +174,12 @@ class RelationExtractor:
                     error=str(exc),
                 )
                 break
+            self.last_completed_calls = idx + 1
             for n in result.nodes:
                 nodes[n.node_id] = n
             edges.extend(result.edges)
+            if progress_cb is not None:
+                progress_cb(idx + 1, len(selected))
         return ExtractionResult(nodes=list(nodes.values()), edges=edges)
 
     @staticmethod

@@ -119,6 +119,39 @@ class NetworkXGraph:
         props = {k: v for k, v in data.items() if k not in ("label", "name")}
         return GraphNode(node_id=node_id, label=NodeLabel(data["label"]), name=data["name"], props=props)
 
+    def all_nodes(self) -> list[GraphNode]:
+        out: list[GraphNode] = []
+        for nid, data in self.g.nodes(data=True):
+            props = {k: v for k, v in data.items() if k not in ("label", "name")}
+            out.append(
+                GraphNode(node_id=nid, label=NodeLabel(data["label"]), name=data["name"], props=props)
+            )
+        return out
+
+    def all_edges(self) -> list[GraphEdge]:
+        out: list[GraphEdge] = []
+        for src, tgt, data in self.g.edges(data=True):
+            props = {
+                k: v
+                for k, v in data.items()
+                if k not in ("relation", "as_of", "doc_id", "confidence")
+            }
+            out.append(
+                GraphEdge(
+                    source_id=src,
+                    target_id=tgt,
+                    relation=data["relation"],
+                    as_of=data["as_of"],
+                    doc_id=data.get("doc_id"),
+                    confidence=data.get("confidence", 1.0),
+                    props=props,
+                )
+            )
+        return out
+
+    def stats(self) -> dict[str, int]:
+        return {"nodes": self.g.number_of_nodes(), "edges": self.g.number_of_edges()}
+
     @staticmethod
     def _key(name: str, label: NodeLabel) -> str:
         return f"{label.value}::{name.lower()}"

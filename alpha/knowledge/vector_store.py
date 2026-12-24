@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Protocol, runtime_checkable
+from collections.abc import Callable
+from typing import Any, Protocol, runtime_checkable
 
 from alpha.config import Settings, get_settings
-from alpha.llm import Embedder, get_embedder
+from alpha.llm import Embedder, format_provider_error, get_embedder
 from alpha.schemas import Chunk, RetrievalQuery, ScoredChunk
 from alpha.utils import get_logger, log_event, to_utc
 
@@ -31,20 +32,40 @@ def _section_priority(chunk: Chunk) -> tuple[int, int]:
 
 
 def _is_quota_or_timeout_error(exc: Exception) -> bool:
-    if type(exc).__name__ in ("RateLimitError", "APITimeoutError", "TimeoutError"):
+    if type(exc).__name__ in (
+        "RateLimitError",
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+        "TimeoutError",
+    ):
         return True
     msg = str(exc).lower()
-    return "error code: 429" in msg or "quota exceeded" in msg
+    return any(
+        tok in msg
+        for tok in (
+            "error code: 429",
+            "error code: 503",
+            "error code: 500",
+            "quota exceeded",
+            "rate limit",
+            "overloaded",
+            "high demand",
+            "timed out",
+        )
+    )
 
 
 def _populate_chunk_embeddings(
     chunks: list[Chunk],
     embedder: Embedder,
     batch_size: int = 16,
-) -> None:
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> tuple[int, str | None]:
+    already_embedded = sum(1 for c in chunks if c.embedding is not None)
     pending = [c for c in chunks if c.embedding is None]
     if not pending:
-        return
+        return already_embedded, None
     if len(pending) <= batch_size:
         batches = [pending]
     else:
@@ -52,6 +73,7 @@ def _populate_chunk_embeddings(
         batches = [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
 
     embedded = 0
+    warning: str | None = None
     for batch in batches:
         try:
             vecs = embedder.embed([c.text for c in batch], is_query=False)
@@ -65,11 +87,19 @@ def _populate_chunk_embeddings(
                     total=len(pending),
                     error=str(exc),
                 )
+                remaining = len(pending) - embedded
+                warning = (
+                    f"Embedded {already_embedded + embedded}/{len(chunks)} chunks; "
+                    f"{remaining} remain searchable via keyword BM25 ({format_provider_error(exc)})"
+                )
                 break
             raise
         for c, v in zip(batch, vecs):
             c.embedding = v
         embedded += len(batch)
+        if progress_cb is not None:
+            progress_cb(already_embedded + embedded, len(chunks))
+    return already_embedded + embedded, warning
 
 
 @runtime_checkable
@@ -102,12 +132,97 @@ class InMemoryVectorStore:
     def __init__(self, embedder: Embedder | None = None) -> None:
         self.embedder = embedder or get_embedder()
         self._chunks: dict[str, Chunk] = {}
+        self.last_embedded_count: int = 0
+        self.last_embedding_warning: str | None = None
 
-    def upsert(self, chunks: list[Chunk]) -> int:
-        _populate_chunk_embeddings(chunks, self.embedder)
+    def upsert(
+        self,
+        chunks: list[Chunk],
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> int:
+        embedded, warning = _populate_chunk_embeddings(
+            chunks, self.embedder, progress_cb=progress_cb
+        )
+        self.last_embedded_count = embedded
+        self.last_embedding_warning = warning
         for c in chunks:
             self._chunks[c.meta.chunk_id] = c
         return len(chunks)
+
+    def load_chunks(self, chunks: list[Chunk]) -> int:
+        """Load pre-indexed chunks (preserving stored embeddings) without calling the embedder."""
+        for c in chunks:
+            self._chunks[c.meta.chunk_id] = c
+        return len(chunks)
+
+    def indexed_accessions(self, ticker: str | None = None) -> set[str]:
+        sym = ticker.upper() if ticker else None
+        out: set[str] = set()
+        for c in self._chunks.values():
+            if sym and (c.meta.ticker or "").upper() != sym:
+                continue
+            if c.meta.accession:
+                out.add(c.meta.accession)
+        return out
+
+    def corpus_summary(self) -> dict[str, Any]:
+        by_ticker: dict[str, dict[str, Any]] = {}
+        docs_all: set[str] = set()
+        embedded_total = 0
+        for c in self._chunks.values():
+            m = c.meta
+            t = (m.ticker or "UNSPECIFIED").upper()
+            dt = to_utc(m.as_of)
+            docs_all.add(m.doc_id)
+            has_emb = c.embedding is not None
+            if has_emb:
+                embedded_total += 1
+            entry = by_ticker.setdefault(
+                t,
+                {
+                    "ticker": t,
+                    "chunks": 0,
+                    "embedded_chunks": 0,
+                    "_docs": set(),
+                    "_sources": set(),
+                    "_doc_types": set(),
+                    "earliest_as_of": dt,
+                    "latest_as_of": dt,
+                },
+            )
+            entry["chunks"] += 1
+            if has_emb:
+                entry["embedded_chunks"] += 1
+            entry["_docs"].add(m.doc_id)
+            src = str(m.extra.get("source") or m.source_type.value)
+            entry["_sources"].add(src)
+            entry["_doc_types"].add(m.doc_type.value)
+            if dt < entry["earliest_as_of"]:
+                entry["earliest_as_of"] = dt
+            if dt > entry["latest_as_of"]:
+                entry["latest_as_of"] = dt
+
+        tickers_out = []
+        for entry in sorted(by_ticker.values(), key=lambda x: x["ticker"]):
+            tickers_out.append(
+                {
+                    "ticker": entry["ticker"],
+                    "docs": len(entry["_docs"]),
+                    "chunks": entry["chunks"],
+                    "embedded_chunks": entry["embedded_chunks"],
+                    "earliest_as_of": entry["earliest_as_of"].isoformat(),
+                    "latest_as_of": entry["latest_as_of"].isoformat(),
+                    "sources": sorted(entry["_sources"]),
+                    "doc_types": sorted(entry["_doc_types"]),
+                }
+            )
+        return {
+            "total_chunks": len(self._chunks),
+            "embedded_chunks": embedded_total,
+            "total_docs": len(docs_all),
+            "tickers": tickers_out,
+        }
 
     def search(self, query: RetrievalQuery) -> list[ScoredChunk]:
         candidates = [

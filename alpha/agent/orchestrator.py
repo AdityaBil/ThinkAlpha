@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -62,15 +63,38 @@ class ResearchAgent:
 
     # -- public ------------------------------------------------------------
 
-    def run(self, question: str, ticker: str | None, as_of: datetime) -> AgentState:
+    def run(
+        self,
+        question: str,
+        ticker: str | None,
+        as_of: datetime,
+        *,
+        progress_cb: Callable[..., None] | None = None,
+    ) -> AgentState:
         state = AgentState(
             question=question, ticker=ticker, as_of=as_of,
             trail=ReasoningTrail(question=question),
         )
+        if progress_cb is not None:
+            progress_cb(stage="planning", current=0, total=1, message="Planning retrieval sub-questions…")
         subqueries = self._decompose(state)
-        for sq in subqueries:
+        for idx, sq in enumerate(subqueries, start=1):
+            if progress_cb is not None:
+                progress_cb(
+                    stage="retrieving",
+                    current=idx,
+                    total=len(subqueries),
+                    message=f"Retrieving evidence ({idx}/{len(subqueries)}): {sq[:60]}",
+                )
             self._retrieve(state, sq)
-        self._reason(state)
+        if progress_cb is not None:
+            progress_cb(
+                stage="reasoning",
+                current=0,
+                total=self.settings.agent_max_steps,
+                message=f"Reasoning over {len(state.evidence)} evidence chunks…",
+            )
+        self._reason(state, progress_cb=progress_cb)
         return state
 
     # -- nodes -------------------------------------------------------------
@@ -120,12 +144,17 @@ class ResearchAgent:
         )
         return result.chunks
 
-    def _reason(self, state: AgentState) -> None:
+    def _reason(
+        self,
+        state: AgentState,
+        *,
+        progress_cb: Callable[..., None] | None = None,
+    ) -> None:
         call_history: list[tuple[str, str]] = []
         empty_search_calls = 0
         token_budget = getattr(self.settings, "agent_token_budget", 50000)
 
-        for _ in range(self.settings.agent_max_steps):
+        for step_num in range(1, self.settings.agent_max_steps + 1):
             if state.trail.total_tokens >= token_budget:
                 log_event(
                     logger,
@@ -143,6 +172,14 @@ class ResearchAgent:
                 )
                 return
 
+            if progress_cb is not None:
+                progress_cb(
+                    stage="reasoning",
+                    current=step_num,
+                    total=self.settings.agent_max_steps,
+                    message=f"Reasoning over {len(state.evidence)} evidence chunks (step {step_num}/{self.settings.agent_max_steps})…",
+                )
+
             resp = self.llm.complete(
                 REASON.format(
                     as_of=state.as_of.date(),
@@ -156,16 +193,6 @@ class ResearchAgent:
             state.trail.total_tokens += resp.tokens
             payload = resp.json(default={}) or {}
 
-            state.confidence = float(payload.get("confidence", state.confidence) or 0.0)
-            state.trail.add(
-                AgentStep(
-                    index=self._next(state),
-                    kind="reason",
-                    thought=str(payload.get("reasoning", ""))[:4000],
-                    evidence_chunk_ids=list(state.evidence),
-                )
-            )
-
             # Resolve tool call from structured tool_calls or JSON payload
             tool = None
             if resp.tool_calls:
@@ -173,6 +200,22 @@ class ResearchAgent:
                 tool = {"name": tc.get("name"), "input": tc.get("input", {})}
             elif payload.get("needs_tool") and isinstance(payload.get("tool"), dict):
                 tool = payload.get("tool")
+
+            reasoning_text = str(payload.get("reasoning", "")).strip()
+            if not reasoning_text:
+                if tool and tool.get("name"):
+                    reasoning_text = f"Requesting tool '{tool['name']}' to check supporting data."
+                elif resp.text.strip() and resp.text.strip() not in ("{}", "[]"):
+                    reasoning_text = resp.text.strip()
+            state.confidence = float(payload.get("confidence", state.confidence) or 0.0)
+            state.trail.add(
+                AgentStep(
+                    index=self._next(state),
+                    kind="reason",
+                    thought=reasoning_text[:4000],
+                    evidence_chunk_ids=list(state.evidence),
+                )
+            )
 
             if not tool or not isinstance(tool, dict) or not tool.get("name"):
                 return

@@ -1,0 +1,363 @@
+"""Tests for Gemini 503 failover, embedder timeout, XBRL stripping, SQLite corpus persistence,
+async ingestion jobs, /corpus, and research corpus/cutoff fast-fail."""
+
+from __future__ import annotations
+
+import sys
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+import alpha.api.main as api_main
+from alpha.agent.orchestrator import ResearchAgent
+from alpha.agent.tools import Tool, ToolBox
+from alpha.config import Settings
+from alpha.ingestion.sec import SECFilingParser
+from alpha.knowledge.builder import IndexStats
+from alpha.knowledge.graph import NetworkXGraph
+from alpha.knowledge.vector_store import InMemoryVectorStore
+from alpha.llm import (
+    HashingEmbedder,
+    LLMResponse,
+    OpenAIEmbedder,
+    format_provider_error,
+    get_llm,
+)
+from alpha.pipeline import AlphaPipeline
+from alpha.schemas import (
+    Chunk,
+    ChunkMeta,
+    DocType,
+    GraphEdge,
+    GraphNode,
+    NodeLabel,
+    RetrievalQuery,
+    SourceType,
+)
+from alpha.storage.corpus_store import LocalCorpusStore
+from alpha.utils import to_utc
+
+
+def test_gemini_503_immediate_failover_and_cooldown(monkeypatch):
+    class _RateLimitError(Exception):
+        pass
+
+    class _InternalServerError(Exception):
+        pass
+
+    class _NotFoundError(Exception):
+        pass
+
+    class _TimeoutError(Exception):
+        pass
+
+    attempts: list[str] = []
+    client_timeouts: list[float | None] = []
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            client_timeouts.append(kwargs.get("timeout"))
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat))
+            self.embeddings = SimpleNamespace(create=self._create_emb)
+            self.models = SimpleNamespace(
+                list=lambda: SimpleNamespace(
+                    data=[
+                        SimpleNamespace(id="models/gemini-3.8-flash"),
+                        SimpleNamespace(id="models/gemini-3.5-flash-lite"),
+                    ]
+                )
+            )
+
+        def _create_chat(self, **kwargs):
+            m = kwargs["model"]
+            attempts.append(m)
+            if m == "gemini-2.5-flash":
+                raise _InternalServerError("Error code: 503 - model is overloaded")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="healthy", tool_calls=[]))],
+                usage=SimpleNamespace(total_tokens=9),
+            )
+
+        def _create_emb(self, **kwargs):
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[1.0, 0.0]) for _ in kwargs["input"]]
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            OpenAI=_FakeOpenAI,
+            NotFoundError=_NotFoundError,
+            RateLimitError=_RateLimitError,
+            APIConnectionError=_TimeoutError,
+            InternalServerError=_InternalServerError,
+            APITimeoutError=_TimeoutError,
+        ),
+    )
+
+    s = Settings(
+        llm_provider="gemini",
+        llm_model="gemini-2.5-flash",
+        gemini_api_key="gm-key",
+        llm_timeout_seconds=18.0,
+        embedding_provider="gemini",
+        embedding_dim=2,
+    )
+    llm = get_llm(s)
+    r1 = llm.complete("hi")
+    r2 = llm.complete("again")
+    assert r1.text == "healthy"
+    assert r2.text == "healthy"
+    assert attempts == ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.8-flash"]
+    assert llm.active_model == "gemini-3.8-flash"  # type: ignore[attr-defined]
+    assert client_timeouts[0] == 18.0
+
+    # OpenAIEmbedder also enforces configured timeout instead of OpenAI SDK's 600s default
+    OpenAIEmbedder(s)
+    assert client_timeouts[1] == 18.0
+
+    # Human-readable error messages
+    assert "overloaded" in format_provider_error(_InternalServerError("Error code: 503")).lower()
+    assert "rate limit" in format_provider_error(_RateLimitError("Error code: 429")).lower()
+
+
+def test_vector_store_search_degrades_on_503():
+    class InternalServerError(Exception):
+        pass
+
+    class _FlakyEmbedder:
+        dim = 2
+
+        def embed(self, texts: list[str], *, is_query: bool = False):
+            if is_query:
+                raise InternalServerError("Error code: 503 overloaded")
+            return [[1.0, 0.0] for _ in texts]
+
+    store = InMemoryVectorStore(_FlakyEmbedder())
+    chunk = Chunk(
+        meta=ChunkMeta(
+            chunk_id="c1",
+            doc_id="d1",
+            ticker="AAPL",
+            source_type=SourceType.SEC_FILING,
+            doc_type=DocType.TEN_Q,
+            as_of=datetime(2026, 8, 1, tzinfo=UTC),
+        ),
+        text="Services margin expanded.",
+    )
+    store.upsert([chunk])
+    assert store.search(RetrievalQuery(text="services margin", tickers=["AAPL"])) == []
+
+
+def test_sec_parser_strips_inline_xbrl_hidden_blocks():
+    html = """
+    <html><body>
+      <ix:header><ix:hidden>us-gaap:NoiseTag 999999999</ix:hidden></ix:header>
+      <div style="display:none">hidden boilerplate</div>
+      <noscript>enable javascript</noscript>
+      <svg><text>chart noise</text></svg>
+      <p>Item 7. Management Discussion and Analysis</p>
+      <table><tr><td>Services revenue</td><td>$25.0 billion</td></tr></table>
+    </body></html>
+    """
+    doc = SECFilingParser().parse(
+        html,
+        form="10-Q",
+        cik="320193",
+        ticker="AAPL",
+        filing_date="2026-08-01",
+        url="https://sec.gov/example.htm",
+    )
+    assert "us-gaap:NoiseTag" not in doc.text
+    assert "hidden boilerplate" not in doc.text
+    assert "enable javascript" not in doc.text
+    assert "chart noise" not in doc.text
+    assert "Services revenue" in doc.text
+    assert "$25.0 billion" in doc.text
+
+
+def test_local_corpus_store_round_trip_and_hydration(tmp_path):
+    db_path = tmp_path / "alpha.db"
+    corpus = LocalCorpusStore(db_path)
+
+    as_of = datetime(2026, 5, 1, 16, 30, tzinfo=UTC)
+    chunk = Chunk(
+        meta=ChunkMeta(
+            chunk_id="chk_persist_1",
+            doc_id="doc_persist_1",
+            ticker="AAPL",
+            source_type=SourceType.SEC_FILING,
+            doc_type=DocType.TEN_Q,
+            as_of=as_of,
+            section="Item 7",
+            accession="0000320193-26-000001",
+        ),
+        text="Services margin rose to 74.2%.",
+        embedding=[0.25, 0.75],
+    )
+    node_a = GraphNode(node_id="n_aapl", label=NodeLabel.COMPANY, name="Apple Inc.")
+    node_b = GraphNode(node_id="n_fox", label=NodeLabel.COMPANY, name="Foxconn")
+    edge = GraphEdge(
+        source_id="n_fox",
+        target_id="n_aapl",
+        relation="supplier_to",
+        as_of=as_of,
+        doc_id="doc_persist_1",
+        confidence=0.9,
+        props={"chunk_id": "chk_persist_1"},
+    )
+
+    assert corpus.save_chunks([chunk]) == 1
+    assert corpus.save_graph([node_a, node_b], [edge]) == (2, 1)
+
+    settings = Settings(llm_provider="echo", embedding_provider="hashing", data_dir=tmp_path)
+    p = AlphaPipeline.build(settings)
+    p.corpus_store = LocalCorpusStore(db_path)
+    n_chunks, n_nodes, n_edges = p.hydrate_local_corpus()
+    assert (n_chunks, n_nodes, n_edges) == (1, 2, 1)
+    assert "chk_persist_1" in p.retriever.bm25._docs
+    loaded_chunk = p.vector_store.get(["chk_persist_1"])[0]
+    assert loaded_chunk.embedding == [0.25, 0.75]
+    assert p.vector_store.indexed_accessions("AAPL") == {"0000320193-26-000001"}  # type: ignore[attr-defined]
+    assert isinstance(p.graph, NetworkXGraph)
+    assert p.graph.stats() == {"nodes": 2, "edges": 1}
+
+
+def test_async_ingest_job_corpus_and_research_fast_fail(monkeypatch):
+    client = TestClient(api_main.app)
+
+    # Mock pipeline.ingest_sec to report live stages cleanly
+    def _fake_ingest_sec(**kwargs):
+        cb = kwargs.get("progress_cb")
+        if cb:
+            cb(stage="downloading", current=1, total=2, message="Downloading 10-Q (1/2)…")
+            cb(stage="embedding", current=16, total=32, message="Generating embeddings (16/32)…")
+        return IndexStats(
+            chunks_indexed=32,
+            embedded_chunks=32,
+            nodes=4,
+            edges=5,
+            warnings=["Graph extraction paused after 4/8 sections (time budget reached)."],
+            earliest_as_of="2026-05-01T16:30:00+00:00",
+            latest_as_of="2026-08-01T16:30:00+00:00",
+        )
+
+    monkeypatch.setattr(api_main.pipeline, "ingest_sec", _fake_ingest_sec)
+    resp = client.post(
+        "/ingest/sec/jobs",
+        json={"cik": "0000320193", "ticker": "AAPL", "limit": 2, "build_graph": False},
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["job_id"]
+    poll = client.get(f"/ingest/jobs/{job_id}")
+    assert poll.status_code == 200
+    body = poll.json()
+    assert body["status"] == "done"
+    assert body["progress"] == 100
+    assert body["result"]["chunks_indexed"] == 32
+    assert body["result"]["graph_edges"] == 5
+    assert body["warnings"]
+
+    # /corpus and /health respond with structured corpus summary
+    corpus_resp = client.get("/corpus")
+    assert corpus_resp.status_code == 200
+    assert "tickers" in corpus_resp.json()
+    assert "graph_nodes" in corpus_resp.json()
+
+    health = client.get("/health").json()
+    assert "corpus" in health
+
+    # Research fast-fails cleanly (HTTP 200 with status="error") when ticker has no indexed filings
+    r_missing = client.post(
+        "/research",
+        json={"question": "What are the key risks?", "ticker": "NOFILING"},
+    )
+    assert r_missing.status_code == 200
+    poll_missing = client.get(f"/research/{r_missing.json()['job_id']}")
+    assert poll_missing.status_code == 200
+    assert poll_missing.json()["status"] == "error"
+    assert "NOFILING" in poll_missing.json()["error"]
+
+    # Research fast-fails cleanly on point-in-time cutoff mismatch
+    isolated_store = InMemoryVectorStore(HashingEmbedder(dim=16))
+    future_chunk = Chunk(
+        meta=ChunkMeta(
+            chunk_id="chk_cutoff_1",
+            doc_id="doc_cutoff_1",
+            ticker="CUTOFF",
+            source_type=SourceType.SEC_FILING,
+            doc_type=DocType.TEN_Q,
+            as_of=datetime(2026, 8, 1, 16, 30, tzinfo=UTC),
+        ),
+        text="Future filing text.",
+    )
+    isolated_store.upsert([future_chunk])
+    monkeypatch.setitem(api_main.pipeline.retriever.bm25._docs, "chk_cutoff_1", future_chunk)
+    r_cutoff = client.post(
+        "/research",
+        json={
+            "question": "Check older date mismatch",
+            "ticker": "CUTOFF",
+            "as_of": "2024-08-01T16:45:00Z",
+        },
+    )
+    assert r_cutoff.status_code == 200
+    poll_cutoff = client.get(f"/research/{r_cutoff.json()['job_id']}")
+    assert poll_cutoff.status_code == 200
+    assert poll_cutoff.json()["status"] == "error"
+    assert "2026-08-01" in poll_cutoff.json()["error"]
+
+
+def test_agent_reason_populates_thought_for_tool_call_without_text():
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = MagicMock(chunks=[], latency_ms=1.0, graph_context=[])
+    toolbox = ToolBox(
+        [
+            Tool(
+                name="calc",
+                description="calc",
+                parameters={"type": "object", "properties": {"x": {"type": "number"}}},
+                fn=lambda x: {"ok": x},
+            )
+        ]
+    )
+
+    class _ToolOnlyOnceLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, prompt, *, system=None, tools=None, max_tokens=None):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(text='["subq"]', tokens=5)
+            if self.calls == 2:
+                return LLMResponse(
+                    text="",
+                    tool_calls=[{"name": "calc", "input": {"x": 2}, "id": "t1"}],
+                    tokens=10,
+                )
+            return LLMResponse(text='{"reasoning": "done", "needs_tool": false, "confidence": 0.5}', tokens=10)
+
+    agent = ResearchAgent(
+        retriever=mock_retriever,
+        toolbox=toolbox,
+        llm=_ToolOnlyOnceLLM(),
+        settings=Settings(agent_max_steps=3, agent_max_subqueries=1),
+    )
+    state = agent.run("Test", "AAPL", to_utc("2026-08-01T00:00:00Z"))
+    reason_steps = [s for s in state.trail.steps if s.kind == "reason"]
+    assert reason_steps[0].thought and "calc" in reason_steps[0].thought
+
+
+@pytest.mark.parametrize("bad_msg", ["", "   "])
+def test_ingest_request_rejects_empty_ticker_and_cik(bad_msg):
+    from pydantic import ValidationError
+
+    from alpha.api.main import IngestSECRequest
+
+    with pytest.raises(ValidationError):
+        IngestSECRequest(cik=bad_msg, ticker=bad_msg)

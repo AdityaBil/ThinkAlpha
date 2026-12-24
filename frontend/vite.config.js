@@ -6,6 +6,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/health': 'http://127.0.0.1:8000',
+      '/ready': 'http://127.0.0.1:8000',
+      '/corpus': 'http://127.0.0.1:8000',
       '/ingest': 'http://127.0.0.1:8000',
       '/research': 'http://127.0.0.1:8000',
       '/signals': 'http://127.0.0.1:8000',

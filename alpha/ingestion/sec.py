@@ -212,8 +212,20 @@ class SECFilingParser:
     @staticmethod
     def _html_to_text(html: str) -> str:
         tree = HTMLParser(html)
-        for tag in tree.css("script, style, table.hidden"):
+        for tag in tree.css(
+            "script, style, noscript, svg, table.hidden, [hidden], "
+            "[style*='display:none'], [style*='display: none']"
+        ):
             tag.decompose()
+        # Strip inline-XBRL metadata blocks (often megabytes of hidden XML/taxonomy text).
+        for node in list(tree.css("*")):
+            if node.tag and node.tag.lower() in (
+                "ix:header",
+                "ix:hidden",
+                "ix:resources",
+                "ix:references",
+            ):
+                node.decompose()
         # keep table text -- financial statements live in tables
         text = tree.body.text(separator="\n") if tree.body else tree.text(separator="\n")
         return normalise_whitespace(text)

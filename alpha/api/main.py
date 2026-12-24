@@ -10,13 +10,16 @@ from __future__ import annotations
 import hmac
 import logging
 import re
+import threading
 import time
+import uuid
 from bisect import bisect_right
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,7 +39,7 @@ from alpha.ingestion.international import (
     fetch_documents_for_asset,
 )
 from alpha.ingestion.sec import SECClient
-from alpha.llm import ProviderUnavailableError, check_provider_status
+from alpha.llm import ProviderUnavailableError, check_provider_status, format_provider_error
 from alpha.pipeline import AlphaPipeline
 from alpha.schemas import (
     AgentStep,
@@ -51,6 +54,7 @@ from alpha.schemas import (
     Signal,
     SignalType,
 )
+from alpha.storage.corpus_store import LocalCorpusStore
 from alpha.storage.repository import JobRepository, SignalRepository, check_db_connection
 from alpha.utils import get_logger, log_event, to_utc, utcnow
 from alpha.validation.backtest import Backtester
@@ -92,16 +96,75 @@ def _provider_error_for_mode(mode: str) -> str | None:
 job_repo: JobRepository = JobRepository()
 signal_repo: SignalRepository = SignalRepository()
 
+_JOB_LOCK = threading.Lock()
+_INGEST_JOBS: dict[str, dict[str, Any]] = {}
+_RESEARCH_PROGRESS: dict[str, dict[str, Any]] = {}
+_MAX_TRACKED_JOBS = 50
+
+
+def _prune_dict(store: dict[str, Any], limit: int = _MAX_TRACKED_JOBS) -> None:
+    while len(store) > limit:
+        oldest_key = next(iter(store))
+        store.pop(oldest_key, None)
+
+
+def _corpus_summary_payload() -> dict[str, Any]:
+    if hasattr(pipeline.vector_store, "corpus_summary"):
+        summary: dict[str, Any] = dict(pipeline.vector_store.corpus_summary())
+    else:
+        summary = {
+            "total_chunks": len(pipeline.retriever.bm25._docs),
+            "embedded_chunks": 0,
+            "total_docs": len({c.meta.doc_id for c in pipeline.retriever.bm25._docs.values()}),
+            "tickers": [],
+        }
+    g_stats = pipeline.graph.stats() if hasattr(pipeline.graph, "stats") else {"nodes": 0, "edges": 0}
+    summary["graph_nodes"] = g_stats["nodes"]
+    summary["graph_edges"] = g_stats["edges"]
+    return summary
+
+
+def _set_ingest_job(job_id: str, **updates: Any) -> None:
+    with _JOB_LOCK:
+        entry = _INGEST_JOBS.setdefault(job_id, {"job_id": job_id, "warnings": []})
+        entry.update(updates)
+        entry["updated_at"] = utcnow().isoformat()
+
+
+def _set_research_progress(job_id: str, *, stage: str, current: int = 0, total: int = 0, message: str = "") -> None:
+    with _JOB_LOCK:
+        _RESEARCH_PROGRESS[job_id] = {
+            "stage": stage,
+            "current": current,
+            "total": total,
+            "message": message,
+        }
+        _prune_dict(_RESEARCH_PROGRESS)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    if settings.vector_backend == "memory" and pipeline.corpus_store is None:
+        pipeline.corpus_store = LocalCorpusStore(Path(settings.data_dir) / "alpha.db")
     try:
-        hydrated = pipeline.hydrate_bm25()
-        if hydrated:
-            log_event(logger, logging.INFO, "bm25_hydrated", chunks=hydrated)
+        if pipeline.corpus_store is not None:
+            n_chunks, n_nodes, n_edges = pipeline.hydrate_local_corpus()
+            if n_chunks or n_nodes or n_edges:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "local_corpus_hydrated",
+                    chunks=n_chunks,
+                    nodes=n_nodes,
+                    edges=n_edges,
+                )
+        else:
+            hydrated = pipeline.hydrate_bm25()
+            if hydrated:
+                log_event(logger, logging.INFO, "bm25_hydrated", chunks=hydrated)
     except Exception as exc:
-        log_event(logger, logging.WARNING, "bm25_hydrate_failed", error=str(exc))
+        log_event(logger, logging.WARNING, "corpus_hydrate_failed", error=str(exc))
 
     try:
         recovered = job_repo.recover_interrupted_jobs()
@@ -251,6 +314,24 @@ class ResearchRequest(BaseModel):
 class JobRef(BaseModel):
     job_id: str
     status: Literal["queued", "running", "done", "error"]
+    stage: str | None = None
+    message: str | None = None
+    current: int | None = None
+    total: int | None = None
+    error: str | None = None
+
+
+class IngestJobRef(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "done", "error"]
+    stage: str = "queued"
+    message: str = "Queued for ingestion…"
+    current: int = 0
+    total: int = 0
+    progress: int = 0
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 @app.get("/health")
@@ -260,6 +341,16 @@ def health() -> dict:
     mode = provider_info["mode"]
     provider_err = _provider_error_for_mode(mode)
 
+    llm_info = dict(provider_info["llm"])
+    active_llm = getattr(pipeline.llm, "active_model", None)
+    if active_llm and mode == "operational":
+        llm_info["active_model"] = active_llm
+    emb_info = dict(provider_info["embeddings"])
+    active_emb = getattr(getattr(pipeline.vector_store, "embedder", None), "active_model", None)
+    if active_emb and mode == "operational":
+        emb_info["active_model"] = active_emb
+
+    corpus = _corpus_summary_payload()
     status = "ok" if mode in ("operational", "demo") and not provider_err else "degraded"
     payload = {
         "status": status,
@@ -267,8 +358,16 @@ def health() -> dict:
         "as_of": utcnow().isoformat(),
         "auth_required": bool(settings.api_key and settings.api_key.strip()),
         "bm25_chunks": len(pipeline.retriever.bm25._docs),
-        "llm": provider_info["llm"],
-        "embeddings": provider_info["embeddings"],
+        "corpus": {
+            "total_chunks": corpus["total_chunks"],
+            "embedded_chunks": corpus["embedded_chunks"],
+            "total_docs": corpus["total_docs"],
+            "graph_nodes": corpus["graph_nodes"],
+            "graph_edges": corpus["graph_edges"],
+            "tickers": [t["ticker"] for t in corpus["tickers"]],
+        },
+        "llm": llm_info,
+        "embeddings": emb_info,
         "stores": {
             "vector": settings.vector_backend,
             "graph": settings.graph_backend,
@@ -277,6 +376,11 @@ def health() -> dict:
     if provider_err:
         payload["error"] = provider_err
     return payload
+
+
+@app.get("/corpus")
+def get_corpus() -> dict[str, Any]:
+    return _corpus_summary_payload()
 
 
 @app.get("/ready")
@@ -395,7 +499,15 @@ def _ingest_international_asset(
     limit: int,
     build_graph: bool,
     settings: Settings,
-) -> tuple[int, int, int, list[str]]:
+    progress_cb: Callable[..., None] | None = None,
+) -> tuple[Any, list[str]]:
+    if progress_cb is not None:
+        progress_cb(
+            stage="downloading",
+            current=0,
+            total=1,
+            message=f"Fetching disclosures for {requested_ticker or asset.ticker} ({asset.market})…",
+        )
     nse = NSECorporateAdapter(timeout=6.0) if asset.market == "India" else None
     uk = InvestegateRNSAdapter(timeout=8.0) if asset.market == "UK" else None
     asx = ASXAnnouncementAdapter(timeout=8.0) if asset.market == "Australia" else None
@@ -436,8 +548,126 @@ def _ingest_international_asset(
     if requested_ticker:
         for d in docs:
             d.meta = d.meta.model_copy(update={"ticker": requested_ticker})
-    stats = pipeline.index(docs, build_graph=build_graph)
-    return stats.chunks_indexed, stats.nodes, stats.edges, sources
+    try:
+        stats = pipeline.index(docs, build_graph=build_graph, progress_cb=progress_cb)
+    except TypeError:
+        stats = pipeline.index(docs, build_graph=build_graph)
+    return stats, sources
+
+
+def _stats_to_payload(
+    stats: Any,
+    *,
+    source: str,
+    ticker: str | None,
+) -> dict[str, Any]:
+    earliest = getattr(stats, "earliest_as_of", None)
+    latest = getattr(stats, "latest_as_of", None)
+    skipped = int(getattr(stats, "skipped_docs", 0))
+    if (not earliest or not latest) and ticker:
+        summary = _corpus_summary_payload()
+        for entry in summary["tickers"]:
+            if entry["ticker"] == ticker.upper():
+                earliest = earliest or entry["earliest_as_of"]
+                latest = latest or entry["latest_as_of"]
+                break
+    return {
+        "chunks_indexed": stats.chunks_indexed,
+        "embedded_chunks": int(getattr(stats, "embedded_chunks", stats.chunks_indexed)),
+        "skipped_existing": skipped,
+        "graph_nodes": stats.nodes,
+        "graph_edges": stats.edges,
+        "source": source,
+        "ticker": ticker,
+        "warnings": list(getattr(stats, "warnings", []) or []),
+        "earliest_as_of": earliest,
+        "latest_as_of": latest,
+    }
+
+
+def _execute_ingest(
+    req: IngestSECRequest,
+    *,
+    settings: Settings,
+    progress_cb: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    raw_cik = req.cik.strip()
+    ticker = (req.ticker or "").strip().upper() or None
+    has_explicit_cik = bool(raw_cik) and not (
+        raw_cik in ("0000320193", "320193") and ticker not in (None, "AAPL")
+    )
+
+    asset = _find_universe_asset(ticker) if ticker else None
+
+    if not has_explicit_cik and asset is not None and asset.market != "US":
+        stats, sources = _ingest_international_asset(
+            asset,
+            requested_ticker=ticker,
+            limit=req.limit,
+            build_graph=req.build_graph,
+            settings=settings,
+            progress_cb=progress_cb,
+        )
+        return _stats_to_payload(
+            stats,
+            source=", ".join(sources) if sources else asset.market,
+            ticker=ticker or asset.ticker,
+        )
+
+    cik = raw_cik if has_explicit_cik else ""
+    if not cik and ticker:
+        if progress_cb is not None:
+            progress_cb(
+                stage="listing",
+                current=0,
+                total=req.limit,
+                message=f"Resolving SEC CIK for {ticker}…",
+            )
+        cik = _lookup_sec_cik_by_ticker(ticker, settings) or ""
+    if not cik:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No SEC CIK or supported market asset found for ticker '{ticker}'. "
+                "Enter a 10-digit SEC CIK or try a supported US or international ticker (e.g. AAPL, MSFT, SBIN)."
+            ),
+        )
+
+    try:
+        stats = pipeline.ingest_sec(
+            cik=cik,
+            ticker=ticker,
+            forms=tuple(req.forms),
+            limit=req.limit,
+            build_graph=req.build_graph,
+            skip_existing=True,
+            progress_cb=progress_cb,
+        )
+    except TypeError:
+        stats = pipeline.ingest_sec(
+            cik=cik,
+            ticker=ticker,
+            forms=tuple(req.forms),
+            limit=req.limit,
+            build_graph=req.build_graph,
+        )
+    return _stats_to_payload(stats, source="sec_edgar", ticker=ticker)
+
+
+def _progress_pct(stage: str, current: int, total: int) -> int:
+    frac = (current / total) if total > 0 else 0.0
+    frac = max(0.0, min(1.0, frac))
+    ranges = {
+        "queued": (2, 2),
+        "listing": (5, 12),
+        "downloading": (12, 42),
+        "chunking": (42, 50),
+        "embedding": (50, 78),
+        "graph": (78, 98),
+        "done": (100, 100),
+    }
+    lo, hi = ranges.get(stage, (10, 90))
+    return int(round(lo + (hi - lo) * frac))
 
 
 @app.post("/ingest/sec", dependencies=[Depends(require_api_key)])
@@ -448,50 +678,8 @@ def ingest_sec(req: IngestSECRequest) -> dict:
     if req.build_graph and provider_err:
         raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {provider_err}")
 
-    raw_cik = req.cik.strip()
-    ticker = (req.ticker or "").strip().upper() or None
-    has_explicit_cik = bool(raw_cik) and not (
-        raw_cik in ("0000320193", "320193") and ticker not in (None, "AAPL")
-    )
-
-    asset = _find_universe_asset(ticker) if ticker else None
-
     try:
-        if not has_explicit_cik and asset is not None and asset.market != "US":
-            chunks_idx, nodes_cnt, edges_cnt, sources = _ingest_international_asset(
-                asset,
-                requested_ticker=ticker,
-                limit=req.limit,
-                build_graph=req.build_graph,
-                settings=settings,
-            )
-            return {
-                "chunks_indexed": chunks_idx,
-                "graph_nodes": nodes_cnt,
-                "graph_edges": edges_cnt,
-                "source": ", ".join(sources) if sources else asset.market,
-                "ticker": ticker or asset.ticker,
-            }
-
-        cik = raw_cik if has_explicit_cik else ""
-        if not cik and ticker:
-            cik = _lookup_sec_cik_by_ticker(ticker, settings) or ""
-        if not cik:
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    f"No SEC CIK or supported market asset found for ticker '{ticker}'. "
-                    "Enter a 10-digit SEC CIK or try a supported US or international ticker (e.g. AAPL, MSFT, SBIN)."
-                ),
-            )
-
-        stats = pipeline.ingest_sec(
-            cik=cik,
-            ticker=ticker,
-            forms=tuple(req.forms),
-            limit=req.limit,
-            build_graph=req.build_graph,
-        )
+        return _execute_ingest(req, settings=settings)
     except HTTPException:
         raise
     except Exception as exc:
@@ -499,18 +687,150 @@ def ingest_sec(req: IngestSECRequest) -> dict:
             logger,
             logging.ERROR,
             "ingest_sec_failed",
-            cik=raw_cik or None,
-            ticker=ticker,
+            cik=req.cik.strip() or None,
+            ticker=(req.ticker or "").strip().upper() or None,
             error=str(exc),
         )
-        raise HTTPException(status_code=502, detail=f"Filing ingestion failed: {exc}") from exc
-    return {
-        "chunks_indexed": stats.chunks_indexed,
-        "graph_nodes": stats.nodes,
-        "graph_edges": stats.edges,
-        "source": "sec_edgar",
-        "ticker": ticker,
-    }
+        raise HTTPException(
+            status_code=502, detail=f"Filing ingestion failed: {format_provider_error(exc)}"
+        ) from exc
+
+
+@app.post("/ingest/sec/jobs", response_model=IngestJobRef, dependencies=[Depends(require_api_key)])
+def start_ingest_sec_job(req: IngestSECRequest, background: BackgroundTasks) -> IngestJobRef:
+    settings = get_settings()
+    provider_info = check_provider_status(settings)
+    provider_err = _provider_error_for_mode(provider_info["mode"])
+    if req.build_graph and provider_err:
+        raise HTTPException(status_code=503, detail=f"LLM provider unavailable: {provider_err}")
+
+    job_id = uuid.uuid4().hex
+    with _JOB_LOCK:
+        _INGEST_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "message": f"Queued ingestion for {req.ticker or req.cik}…",
+            "current": 0,
+            "total": req.limit,
+            "progress": 2,
+            "result": None,
+            "error": None,
+            "warnings": [],
+            "updated_at": utcnow().isoformat(),
+        }
+        _prune_dict(_INGEST_JOBS)
+
+    def _on_progress(stage: str, current: int = 0, total: int = 0, message: str = "") -> None:
+        _set_ingest_job(
+            job_id,
+            status="running",
+            stage=stage,
+            current=current,
+            total=total,
+            progress=_progress_pct(stage, current, total),
+            message=message or stage,
+        )
+
+    def _run_ingest() -> None:
+        t0 = time.perf_counter()
+        _on_progress("listing", 0, req.limit, f"Starting ingestion for {req.ticker or req.cik}…")
+        try:
+            result = _execute_ingest(req, settings=settings, progress_cb=_on_progress)
+            duration_s = round(time.perf_counter() - t0, 1)
+            result["duration_seconds"] = duration_s
+            warnings = list(result.get("warnings") or [])
+            if result.get("chunks_indexed", 0) == 0 and result.get("skipped_existing", 0) > 0:
+                msg = f"All {result['skipped_existing']} recent filing(s) are already indexed."
+            else:
+                msg = (
+                    f"Indexed {result['chunks_indexed']} chunks "
+                    f"({result.get('embedded_chunks', 0)} embedded) and "
+                    f"{result['graph_edges']} graph edges in {duration_s}s."
+                )
+            _set_ingest_job(
+                job_id,
+                status="done",
+                stage="done",
+                current=req.limit,
+                total=req.limit,
+                progress=100,
+                message=msg,
+                result=result,
+                warnings=warnings,
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                "ingest_job_completed",
+                job_id=job_id,
+                ticker=req.ticker,
+                chunks=result.get("chunks_indexed"),
+                embedded=result.get("embedded_chunks"),
+                edges=result.get("graph_edges"),
+                duration_s=duration_s,
+            )
+        except HTTPException as exc:
+            _set_ingest_job(
+                job_id,
+                status="error",
+                stage="error",
+                error=str(exc.detail),
+                message=str(exc.detail),
+            )
+        except Exception as exc:
+            formatted = format_provider_error(exc)
+            _set_ingest_job(
+                job_id,
+                status="error",
+                stage="error",
+                error=formatted,
+                message=formatted,
+            )
+            log_event(
+                logger,
+                logging.ERROR,
+                "ingest_job_failed",
+                job_id=job_id,
+                ticker=req.ticker,
+                error=str(exc),
+            )
+
+    background.add_task(_run_ingest)
+    return IngestJobRef(
+        job_id=job_id,
+        status="queued",
+        stage="queued",
+        message=f"Queued ingestion for {req.ticker or req.cik}…",
+        current=0,
+        total=req.limit,
+        progress=2,
+    )
+
+
+@app.get(
+    "/ingest/jobs/{job_id}",
+    response_model=IngestJobRef,
+    dependencies=[Depends(require_api_key)],
+)
+def get_ingest_job(job_id: str) -> IngestJobRef:
+    with _JOB_LOCK:
+        entry = _INGEST_JOBS.get(job_id)
+        if entry is None:
+            raise HTTPException(404, "unknown ingestion job")
+        data = dict(entry)
+    return IngestJobRef(
+        job_id=data["job_id"],
+        status=_as_job_status(data["status"]),
+        stage=str(data.get("stage") or data["status"]),
+        message=str(data.get("message") or ""),
+        current=int(data.get("current") or 0),
+        total=int(data.get("total") or 0),
+        progress=int(data.get("progress") or 0),
+        result=data.get("result"),
+        error=data.get("error"),
+        warnings=list(data.get("warnings") or []),
+    )
 
 
 @app.post("/research", response_model=JobRef, dependencies=[Depends(require_api_key)])
@@ -541,13 +861,54 @@ def start_research(req: ResearchRequest, background: BackgroundTasks) -> JobRef:
     if not created and job.status in ("queued", "running", "done"):
         return JobRef(job_id=job.job_id, status=_as_job_status(job.status))
 
+    def _check_corpus_coverage() -> str | None:
+        if not req.ticker:
+            return None
+        sym = req.ticker.upper()
+        cutoff = to_utc(req.as_of) if req.as_of else utcnow()
+        bm25_docs = [
+            c for c in pipeline.retriever.bm25._docs.values()
+            if (c.meta.ticker or "").upper() == sym
+        ]
+        if not bm25_docs:
+            return (
+                f"No filings indexed for {sym} yet. Click 'Add filings' to ingest "
+                f"{sym} filings before running research."
+            )
+        matching = [c for c in bm25_docs if to_utc(c.meta.as_of) <= cutoff]
+        if not matching:
+            dates = sorted(to_utc(c.meta.as_of).date() for c in bm25_docs)
+            return (
+                f"No indexed filings for {sym} on or before {cutoff.date().isoformat()}. "
+                f"Available filings span {dates[0].isoformat()} to {dates[-1].isoformat()}. "
+                f"Set 'Information available by' to {dates[-1].isoformat()} or later."
+            )
+        return None
+
     def _run() -> None:
         t0 = time.perf_counter()
         job_repo.update_job(job.job_id, status="running")
+        _set_research_progress(
+            job.job_id, stage="checking", current=0, total=1, message="Checking indexed filings…"
+        )
         log_event(logger, logging.INFO, "job_started", job_id=job.job_id, ticker=req.ticker)
         try:
-            output = pipeline.research(req.question, req.ticker, req.as_of)
+            coverage_err = _check_corpus_coverage()
+            if coverage_err:
+                job_repo.update_job(job.job_id, status="error", error=coverage_err)
+                _set_research_progress(job.job_id, stage="error", message=coverage_err)
+                return
+
+            def _on_step(stage: str, current: int = 0, total: int = 0, message: str = "") -> None:
+                _set_research_progress(
+                    job.job_id, stage=stage, current=current, total=total, message=message
+                )
+
+            output = pipeline.research(
+                req.question, req.ticker, req.as_of, progress_cb=_on_step
+            )
             job_repo.update_job(job.job_id, status="done", result=output.model_dump(mode="json"))
+            _set_research_progress(job.job_id, stage="done", current=1, total=1, message="Complete")
             if output.signals:
                 signal_repo.save_signals(output.signals, trail=output.trail.model_dump(mode="json"))
             duration_ms = (time.perf_counter() - t0) * 1000
@@ -562,9 +923,11 @@ def start_research(req: ResearchRequest, background: BackgroundTasks) -> JobRef:
             )
         except Exception as exc:
             duration_ms = (time.perf_counter() - t0) * 1000
+            friendly_err = format_provider_error(exc)
             job_repo.update_job(
-                job.job_id, status="error", error=f"{type(exc).__name__}: {exc}", increment_retry=True
+                job.job_id, status="error", error=friendly_err, increment_retry=True
             )
+            _set_research_progress(job.job_id, stage="error", message=friendly_err)
             log_event(
                 logger,
                 logging.ERROR,
@@ -575,7 +938,12 @@ def start_research(req: ResearchRequest, background: BackgroundTasks) -> JobRef:
             )
 
     background.add_task(_run)
-    return JobRef(job_id=job.job_id, status=_as_job_status(job.status))
+    return JobRef(
+        job_id=job.job_id,
+        status=_as_job_status(job.status),
+        stage="queued",
+        message="Queued research run…",
+    )
 
 
 @app.get(
@@ -588,9 +956,23 @@ def get_research(job_id: str):
     if job is None:
         raise HTTPException(404, "unknown job")
     if job.status == "error":
-        raise HTTPException(500, job.error or "Job execution failed")
+        return JobRef(
+            job_id=job.job_id,
+            status="error",
+            stage="error",
+            error=job.error or "Job execution failed",
+        )
     if job.status != "done":
-        return JobRef(job_id=job.job_id, status=_as_job_status(job.status))
+        with _JOB_LOCK:
+            prog = dict(_RESEARCH_PROGRESS.get(job_id, {}))
+        return JobRef(
+            job_id=job.job_id,
+            status=_as_job_status(job.status),
+            stage=cast(str | None, prog.get("stage")),
+            message=cast(str | None, prog.get("message")),
+            current=cast(int | None, prog.get("current")),
+            total=cast(int | None, prog.get("total")),
+        )
     return job.result
 
 
@@ -853,6 +1235,7 @@ def get_sample_data() -> dict:
             prices=_SamplePriceProvider(), settings=pipeline.settings
         ).run(sample.signals)
     return {
+        "is_sample": True,
         "research": sample.model_dump(mode="json"),
         "signals": [s.model_dump(mode="json") for s in sample.signals],
         "backtest": backtest_rep.model_dump(mode="json"),
