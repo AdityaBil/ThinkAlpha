@@ -15,7 +15,7 @@ services:
       - key: ALPHA_LLM_MODEL
         value: gemini-3.8-flash
       - key: ALPHA_LLM_TIMEOUT_SECONDS
-        value: "20"
+        value: "35"
       - key: ALPHA_AGENT_MAX_STEPS
         value: "3"
       - key: ALPHA_AGENT_MAX_SUBQUERIES

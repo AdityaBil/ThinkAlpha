@@ -687,6 +687,7 @@ class OpenAILLM:
         self._client = _build_openai_client(api_key, base_url=base_url, timeout=timeout)
         self._max_retries = getattr(settings, "llm_max_retries", 3)
         self._cooldowns: dict[str, float] = {}
+        self._no_reasoning_effort: set[str] = set()
         self._discovered_models: list[str] | None = None
         self._discovered_at: float = 0.0
 
@@ -726,10 +727,26 @@ class OpenAILLM:
             sanitize = self._provider == "gemini"
             kwargs["tools"] = [_to_openai_tool(t, sanitize_gemini=sanitize) for t in tools]
 
+        def _is_reasoning_param_error(exc: Exception) -> bool:
+            msg = str(exc).lower()
+            return (
+                ("400" in msg or type(exc).__name__ == "BadRequestError")
+                and ("reasoning_effort" in msg or "thinking" in msg or "unsupported" in msg)
+            )
+
         def _call_chat(model_name: str) -> Any:
             req_kwargs = dict(kwargs)
             req_kwargs["model"] = model_name
-            return self._client.chat.completions.create(**req_kwargs)
+            if self._provider == "gemini" and model_name not in self._no_reasoning_effort:
+                req_kwargs["reasoning_effort"] = "low"
+            try:
+                return self._client.chat.completions.create(**req_kwargs)
+            except Exception as exc:
+                if "reasoning_effort" in req_kwargs and _is_reasoning_param_error(exc):
+                    self._no_reasoning_effort.add(model_name)
+                    req_kwargs.pop("reasoning_effort", None)
+                    return self._client.chat.completions.create(**req_kwargs)
+                raise
 
         t0 = time.perf_counter()
         resp, active_model = _call_openai_with_gemini_fallback(
@@ -741,7 +758,7 @@ class OpenAILLM:
             kind="llm",
             max_retries=self._max_retries,
             max_total_wait=35.0 if self._provider == "gemini" else None,
-            max_total_seconds=45.0 if self._provider == "gemini" else None,
+            max_total_seconds=90.0 if self._provider == "gemini" else None,
             cooldowns=self._cooldowns if self._provider == "gemini" else None,
             discover_fn=self._get_discovered_models if self._provider == "gemini" else None,
         )

@@ -100,16 +100,22 @@ class ResearchAgent:
     # -- nodes -------------------------------------------------------------
 
     def _decompose(self, state: AgentState) -> list[str]:
-        resp = self.llm.complete(
-            DECOMPOSE.format(
-                question=state.question,
-                ticker=state.ticker or "unspecified",
-                max_subqueries=self.settings.agent_max_subqueries,
-            ),
-            system=self._system(state),
-        )
-        state.trail.total_tokens += resp.tokens
-        subs = resp.json(default=[])
+        try:
+            resp = self.llm.complete(
+                DECOMPOSE.format(
+                    question=state.question,
+                    ticker=state.ticker or "unspecified",
+                    max_subqueries=self.settings.agent_max_subqueries,
+                ),
+                system=self._system(state),
+            )
+            state.trail.total_tokens += resp.tokens
+            subs = resp.json(default=[])
+        except Exception as exc:
+            if type(exc).__name__ in ("ProviderUnavailableError", "AuthenticationError", "PermissionDeniedError"):
+                raise
+            log_event(logger, logging.WARNING, "agent_decompose_fallback", error=str(exc))
+            subs = []
         if not isinstance(subs, list) or not subs:
             subs = [state.question]  # degrade to the original question
         subs = [str(s) for s in subs][: self.settings.agent_max_subqueries]
@@ -286,7 +292,7 @@ class ResearchAgent:
         return state.step
 
 
-def render_evidence(chunks, limit: int = 24, chars: int = 1200) -> str:
+def render_evidence(chunks, limit: int = 12, chars: int = 900) -> str:
     parts = []
     for chunk in list(chunks)[:limit]:
         parts.append(

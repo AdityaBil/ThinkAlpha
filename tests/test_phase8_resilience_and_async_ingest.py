@@ -361,3 +361,104 @@ def test_ingest_request_rejects_empty_ticker_and_cik(bad_msg):
 
     with pytest.raises(ValidationError):
         IngestSECRequest(cik=bad_msg, ticker=bad_msg)
+
+
+def test_gemini_low_reasoning_effort_and_bad_request_strip(monkeypatch):
+    class _BadRequestError(Exception):
+        pass
+
+    class _DummyError(Exception):
+        pass
+
+    seen_calls: list[dict] = []
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat))
+
+        def _create_chat(self, **kwargs):
+            seen_calls.append(dict(kwargs))
+            if kwargs["model"] == "gemini-legacy" and "reasoning_effort" in kwargs:
+                raise _BadRequestError("Error code: 400 - reasoning_effort is unsupported")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="fast-ok", tool_calls=[]))],
+                usage=SimpleNamespace(total_tokens=7),
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            OpenAI=_FakeOpenAI,
+            BadRequestError=_BadRequestError,
+            NotFoundError=_DummyError,
+            RateLimitError=_DummyError,
+            APIConnectionError=_DummyError,
+            InternalServerError=_DummyError,
+            APITimeoutError=_DummyError,
+        ),
+    )
+
+    s_modern = Settings(llm_provider="gemini", llm_model="gemini-3.8-flash", gemini_api_key="gm-key")
+    llm_modern = get_llm(s_modern)
+    assert llm_modern.complete("hi").text == "fast-ok"
+    assert seen_calls[0]["reasoning_effort"] == "low"
+
+    seen_calls.clear()
+    s_legacy = Settings(llm_provider="gemini", llm_model="gemini-legacy", gemini_api_key="gm-key")
+    llm_legacy = get_llm(s_legacy)
+    assert llm_legacy.complete("first").text == "fast-ok"
+    assert llm_legacy.complete("second").text == "fast-ok"
+    assert "reasoning_effort" in seen_calls[0]
+    assert "reasoning_effort" not in seen_calls[1]
+    assert "reasoning_effort" not in seen_calls[2]
+
+
+def test_decompose_and_report_writer_transient_fallbacks():
+    from alpha.agent.orchestrator import AgentState
+    from alpha.analysis.report import ReportWriter
+    from alpha.schemas import Evidence, FinancialAnalysis, Finding, ReasoningTrail
+
+    class _TimeoutLLM:
+        def complete(self, prompt, *, system=None, tools=None, max_tokens=None):
+            raise TimeoutError("timed out")
+
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = MagicMock(chunks=[], latency_ms=1.0, graph_context=[])
+    agent = ResearchAgent(
+        retriever=mock_retriever,
+        toolbox=ToolBox([]),
+        llm=_TimeoutLLM(),
+        settings=Settings(agent_max_steps=1, agent_max_subqueries=2),
+    )
+    st = AgentState(
+        question="What drives margins?",
+        ticker="NVDA",
+        as_of=to_utc("2026-12-09T00:00:00Z"),
+        trail=ReasoningTrail(question="What drives margins?"),
+    )
+    assert agent._decompose(st) == ["What drives margins?"]
+
+    ev = Evidence(
+        chunk_id="c1",
+        doc_id="d1",
+        quote="Data center revenue rose sharply.",
+        as_of=to_utc("2026-12-09T00:00:00Z"),
+    )
+    analysis = FinancialAnalysis(
+        ticker="NVDA",
+        as_of=to_utc("2026-12-09T00:00:00Z"),
+        findings=[
+            Finding(
+                category="trend",
+                statement="Data center revenue rose sharply.",
+                polarity="positive",
+                magnitude=0.7,
+                evidence=[ev],
+            )
+        ],
+    )
+    out = ReportWriter(_TimeoutLLM()).write(st, analysis, [])
+    assert "Data center revenue rose sharply." in out.report_markdown
+    assert "assembled from extracted findings" in out.report_markdown
+

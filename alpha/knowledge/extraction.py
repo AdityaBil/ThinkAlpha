@@ -125,7 +125,7 @@ class RelationExtractor:
         chunks: list[Chunk],
         company: str | None = None,
         max_calls: int = 8,
-        max_seconds: float | None = 25.0,
+        max_seconds: float | None = 35.0,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> ExtractionResult:
         self.last_warning = None
