@@ -634,7 +634,7 @@ async function runResearch(ticker, cutoff, question) {
 
 async function pollResearch(jobId) {
   const started = Date.now();
-  for (let attempt = 0; attempt < 180; attempt += 1) {
+  for (let attempt = 0; attempt < 260; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 900));
     const response = await apiFetch(`/research/${jobId}`);
     if (!response.ok) throw new Error(await extractErrorMessage(response, 'Research failed'));

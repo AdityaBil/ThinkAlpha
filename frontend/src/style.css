@@ -33,6 +33,7 @@
 .mode-badge{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:10px;font-weight:750;letter-spacing:.06em;text-transform:uppercase}
 .mode-badge.sample{background:var(--gold-soft);color:#7b632b}
 .mode-badge.live{background:var(--sage-soft);color:var(--sage)}
+.ingest-toast[hidden],.ingest-progress-wrap[hidden],.dialog-result[hidden],.cutoff-hint[hidden],.run-status[hidden]{display:none!important}
 .ingest-toast{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px;padding:13px 15px;border:1px solid #cbdccf;border-radius:10px;background:var(--paper);box-shadow:0 8px 20px rgba(42,55,44,.05)}
 .ingest-toast.warning{border-color:#ead7a5;background:var(--gold-soft)}
 .ingest-toast.error{border-color:#e4bcb3;background:var(--terracotta-soft)}
