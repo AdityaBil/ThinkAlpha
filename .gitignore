@@ -28,3 +28,4 @@ frontend/node_modules/
 data/models/*
 !data/models/alpha_model_card.json
 !data/models/alpha_model_weights.npz
+!data/models/fundamental_snapshot.json

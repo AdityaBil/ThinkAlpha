@@ -15,11 +15,14 @@ from typing import Any
 import numpy as np
 
 from alpha.models.capm import (
+    EXTRA_QUANT_FEATURE_NAMES,
+    FUNDAMENTAL_FEATURE_NAMES,
     QUANT_FEATURE_NAMES,
     RAG_SCALAR_FEATURE_NAMES,
     TRADING_DAYS_PER_YEAR,
     CAPMEstimate,
     estimate_vasicek_beta,
+    extract_extra_quant_features,
     extract_quant_features,
     extract_rag_scalar_features,
 )
@@ -40,12 +43,14 @@ class RuntimeCAPMAlphaModel:
         bias: float,
         mean: np.ndarray,
         scale: np.ndarray,
+        fundamental_snapshot: dict[str, list[float]] | None = None,
     ) -> None:
         self.card = card
         self.weights = weights.astype(np.float64)
         self.bias = float(bias)
         self.mean = mean.astype(np.float64)
         self.scale = np.where(np.abs(scale.astype(np.float64)) > 1e-8, scale.astype(np.float64), 1.0)
+        self.fundamental_snapshot = fundamental_snapshot or {}
         self.model_version = str(card.get("selected_model", {}).get("name", "capm-vasicek-ridge-v1"))
         self.feature_mode = str(card.get("selected_model", {}).get("feature_mode", "joint"))
         self.resid_std = float(card.get("selected_model", {}).get("oos_residual_std", 0.06))
@@ -63,19 +68,42 @@ class RuntimeCAPMAlphaModel:
             return None
         card = json.loads(card_path.read_text(encoding="utf-8"))
         data = np.load(weights_path)
+        fund_snap: dict[str, list[float]] = {}
+        snap_path = card_path.parent / "fundamental_snapshot.json"
+        if snap_path.is_file():
+            try:
+                raw_snap = json.loads(snap_path.read_text(encoding="utf-8"))
+                tickers_map = raw_snap.get("tickers", raw_snap) if isinstance(raw_snap, dict) else {}
+                if isinstance(tickers_map, dict):
+                    fund_snap = {str(k).upper(): [float(x) for x in v] for k, v in tickers_map.items() if isinstance(v, list)}
+            except Exception:
+                fund_snap = {}
         return cls(
             card=card,
             weights=data["coef"],
             bias=float(data["intercept"][0]),
             mean=data["mean"],
             scale=data["scale"],
+            fundamental_snapshot=fund_snap,
         )
 
     def _build_feature_vector(
         self,
         quant_vec: np.ndarray,
         rag_vec: np.ndarray,
-    ) -> np.ndarray:
+        extra_quant_vec: np.ndarray | None = None,
+        fund_vec: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, bool]:
+        if self.feature_mode == "quant_fundamental":
+            eq = extra_quant_vec if extra_quant_vec is not None else np.zeros(len(EXTRA_QUANT_FEATURE_NAMES), dtype=np.float64)
+            has_f = fund_vec is not None
+            fv = fund_vec if fund_vec is not None else np.zeros(len(FUNDAMENTAL_FEATURE_NAMES), dtype=np.float64)
+            raw = np.concatenate([quant_vec, eq, fv], axis=0)
+            if raw.size < self.weights.size:
+                raw = np.pad(raw, (0, self.weights.size - raw.size))
+            elif raw.size > self.weights.size:
+                raw = raw[: self.weights.size]
+            return raw, has_f
         if self.feature_mode == "rag":
             raw = rag_vec
         elif self.feature_mode == "quant":
@@ -86,7 +114,7 @@ class RuntimeCAPMAlphaModel:
             raw = np.pad(raw, (0, self.weights.size - raw.size))
         elif raw.size > self.weights.size:
             raw = raw[: self.weights.size]
-        return raw
+        return raw, True
 
     def predict(
         self,
@@ -132,8 +160,17 @@ class RuntimeCAPMAlphaModel:
         )
         quant_vec, capm_est = extract_quant_features(asset_rets, bench_rets, rf_daily, capm=capm_est)
         rag_vec = extract_rag_scalar_features(rag_features)
-        x = self._build_feature_vector(quant_vec, rag_vec)
+        asset_px = np.array([a_map[d] for d in common], dtype=np.float64)
+        extra_q_vec = extract_extra_quant_features(asset_px, asset_rets, bench_rets, rf_daily)
+        snap_vals = self.fundamental_snapshot.get(ticker.upper())
+        fund_vec = np.array(snap_vals, dtype=np.float64) if snap_vals and len(snap_vals) == len(FUNDAMENTAL_FEATURE_NAMES) else None
+        x, has_fund = self._build_feature_vector(quant_vec, rag_vec, extra_q_vec, fund_vec)
         x_norm = np.clip((x - self.mean) / self.scale, -6.0, 6.0)
+        # Missing SEC fundamentals for non-US/unseen tickers stay strictly neutral (z = 0.0)
+        if self.feature_mode == "quant_fundamental" and not has_fund:
+            q_len = len(QUANT_FEATURE_NAMES) + len(EXTRA_QUANT_FEATURE_NAMES)
+            if x_norm.size > q_len:
+                x_norm[q_len:] = 0.0
 
         pred_alpha = float(np.dot(x_norm, self.weights) + self.bias)
         pred_alpha = float(np.clip(pred_alpha, -0.15, 0.15))
@@ -199,7 +236,12 @@ class RuntimeCAPMAlphaModel:
                 "r_squared": capm_est.r_squared,
                 "benchmark_ticker": benchmark_ticker,
                 "currency": currency,
-                "feature_names": list(QUANT_FEATURE_NAMES) + list(RAG_SCALAR_FEATURE_NAMES),
+                "feature_names": (
+                    list(QUANT_FEATURE_NAMES) + list(EXTRA_QUANT_FEATURE_NAMES) + list(FUNDAMENTAL_FEATURE_NAMES)
+                    if self.feature_mode == "quant_fundamental"
+                    else list(QUANT_FEATURE_NAMES) + list(RAG_SCALAR_FEATURE_NAMES)
+                ),
+                "has_sec_fundamentals": bool(self.feature_mode == "quant_fundamental" and has_fund),
             },
         )
         fusion.assert_point_in_time()

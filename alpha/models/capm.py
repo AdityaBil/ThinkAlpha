@@ -387,6 +387,48 @@ RAG_SCALAR_FEATURE_NAMES: tuple[str, ...] = (
     "net_catalyst_risk",
 )
 
+EXTRA_QUANT_FEATURE_NAMES: tuple[str, ...] = (
+    "capm_resid_mom_12_1m",
+    "high_52w_ratio",
+)
+
+FUNDAMENTAL_FEATURE_NAMES: tuple[str, ...] = (
+    "sue_ni_yoy",
+    "eps_sue_same_filing",
+    "gross_margin_yoy",
+    "revenue_yoy",
+    "revenue_accel",
+    "neg_sloan_accruals",
+    "gross_profitability",
+    "roa_ttm",
+    "pead_freshness",
+)
+
+
+def extract_extra_quant_features(
+    asset_prices: Sequence[float] | np.ndarray,
+    asset_rets: Sequence[float] | np.ndarray,
+    bench_rets: Sequence[float] | np.ndarray,
+    rf_daily: float = 0.04 / TRADING_DAYS_PER_YEAR,
+) -> np.ndarray:
+    """Compute skip-1m CAPM residual momentum (12-1m) and 52w-high proximity (2 dims)."""
+    r_i = np.asarray(asset_rets, dtype=np.float64)
+    r_m = np.asarray(bench_rets, dtype=np.float64)
+    px = np.asarray(asset_prices, dtype=np.float64)
+    n = int(min(r_i.size, r_m.size))
+    if n < 25:
+        return np.zeros(len(EXTRA_QUANT_FEATURE_NAMES), dtype=np.float64)
+    win = min(n, 252)
+    ri_w = r_i[-win:]
+    rm_w = r_m[-win:]
+    est = estimate_vasicek_beta(ri_w, rm_w, rf_daily, prior_beta=1.0, prior_var=0.25)
+    resid = (ri_w - rf_daily) - est.vasicek_beta * (rm_w - rf_daily)
+    mom_12_1 = float(np.clip(np.sum(resid[:-21]), -2.0, 2.0)) if resid.size > 21 else 0.0
+    px_w = px[-min(px.size, 253) :]
+    hi_52w = float(px_w[-1] / max(float(np.max(px_w)), 1e-8)) - 1.0 if px_w.size >= 2 else 0.0
+    arr = np.array([mom_12_1, hi_52w], dtype=np.float64)
+    return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+
 
 def extract_rag_scalar_features(rag: Any | None) -> np.ndarray:
     """Extract compact, interpretable point-in-time RAG scalars (7 dims) without PyTorch."""

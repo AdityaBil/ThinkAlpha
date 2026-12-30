@@ -257,5 +257,81 @@ We extract a **net positive stance** on structural margin expansion over a 21-da
         hit: true
       }
     ]
+  },
+
+  modelCard: {
+    schema_version: "2.0",
+    runtime_loaded: true,
+    methodology: {
+      target: "CAPM Jensen's alpha: (R_i - R_f) - beta_vasicek * (R_m - R_f), cross-sectionally demeaned per rebalance date",
+      beta_estimator: "Vasicek empirical-Bayes shrunk 60d/252d OLS beta using real ^IRX 13-week T-Bill daily risk-free rate",
+      validation: "6 expanding-window purged walk-forward folds (32-calendar-day purge gap > 21-trading-day horizon, 94 non-overlapping OOS months)",
+      portfolio: "Non-overlapping long/short top/bottom 20% quantile, 10 bps round-trip turnover cost",
+      runtime_serving: "Pure NumPy dot product (<2 ms, zero PyTorch required on Render Starter 512 MB RAM); non-US tickers default fundamental z-scores to 0.0.",
+      universe_limitation: "Current US large-cap membership (118 SEC-filing tickers) carries known survivorship bias relative to CRSP/Compustat point-in-time constituents. All SEC EDGAR XBRL facts strictly obey filed <= decision_date; joint_hgb_orth reaches nominal CS IC significance (t=+2.44, p=0.015), while exported linear joint_ridge_orth earns Net Sharpe +0.63 and is EB-damped ×0.50."
+    },
+    dataset: {
+      tickers_used: 118,
+      tickers_with_sec_fundamentals: 118,
+      total_samples: 14748,
+      unique_rebalance_dates: 125,
+      start_date: "2016-06-17",
+      end_date: "2026-10-27"
+    },
+    folds: [
+      { train_end: "2018-12-17", test_start: "2019-01-18", test_end: "2020-03-20" },
+      { train_end: "2020-03-20", test_start: "2020-04-21", test_end: "2021-06-21" },
+      { train_end: "2021-06-19", test_start: "2021-07-21", test_end: "2022-09-20" },
+      { train_end: "2022-09-17", test_start: "2022-10-19", test_end: "2023-12-20" },
+      { train_end: "2023-12-22", test_start: "2024-01-23", test_end: "2025-03-26" },
+      { train_end: "2025-03-24", test_start: "2025-04-25", test_end: "2026-10-27" }
+    ],
+    beta_panel_note: "10y US panel: 252d OLS/Vasicek beta beats 60d by +0.05 R², and 60d Vasicek beats raw 60d OLS & constant 1.0.",
+    beta_forecast_benchmark: {
+      "constant_1.0": { rmse: 0.7508, mae: 0.5637, r2: -0.0226, corr: 0.0 },
+      trailing_ols_60d: { rmse: 0.5851, mae: 0.4257, r2: 0.3789, corr: 0.6323 },
+      blume_adjusted: { rmse: 0.5821, mae: 0.4211, r2: 0.3853, corr: 0.6321 },
+      vasicek_eb_shrunk: { rmse: 0.5814, mae: 0.4176, r2: 0.3867, corr: 0.6224 },
+      vasicek_252d_eb: { rmse: 0.5599, mae: 0.4033, r2: 0.4313, corr: 0.6617 },
+      trailing_ols_252d: { rmse: 0.5566, mae: 0.4022, r2: 0.4379, corr: 0.664 }
+    },
+    single_factor_audit: {
+      revenue_yoy: { cs_ic_mean: 0.0288, cs_ic_nw_tstat: 2.06, ex_post_alpha_nw_tstat: 0.937 },
+      neg_sloan_accruals: { cs_ic_mean: 0.0175, cs_ic_nw_tstat: 1.61, ex_post_alpha_nw_tstat: 2.232 },
+      gross_profitability: { cs_ic_mean: 0.0147, cs_ic_nw_tstat: 1.087, ex_post_alpha_nw_tstat: 1.905 },
+      mom_12_1_resid: { cs_ic_mean: 0.0139, cs_ic_nw_tstat: 0.949, ex_post_alpha_nw_tstat: 0.581 },
+      eps_sue_same_filing: { cs_ic_mean: 0.0074, cs_ic_nw_tstat: 0.82, ex_post_alpha_nw_tstat: -0.47 },
+      sue_ni_yoy: { cs_ic_mean: 0.0061, cs_ic_nw_tstat: 0.605, ex_post_alpha_nw_tstat: -0.502 }
+    },
+    alpha_benchmark_oos: {
+      capm_only_zero_alpha: { cs_ic_mean: 0.0, cs_ic_nw_tstat: 0.0, cs_ic_pvalue: 1.0, annualized_net_sharpe: 0.0, annualized_net_return: 0.0, ex_post_portfolio_beta: 0.0, period_hit_rate: 0.0 },
+      momentum_12_1_resid: { cs_ic_mean: 0.0111, cs_ic_nw_tstat: 0.626, cs_ic_pvalue: 0.5315, annualized_net_sharpe: 0.129, annualized_net_return: 0.011, ex_post_portfolio_beta: -0.0353, period_hit_rate: 0.5 },
+      reversal_21d_resid: { cs_ic_mean: 0.0066, cs_ic_nw_tstat: 0.386, cs_ic_pvalue: 0.6998, annualized_net_sharpe: -0.214, annualized_net_return: -0.015, ex_post_portfolio_beta: 0.0005, period_hit_rate: 0.4681 },
+      low_idio_vol: { cs_ic_mean: -0.0182, cs_ic_nw_tstat: -1.249, cs_ic_pvalue: 0.2117, annualized_net_sharpe: -0.867, annualized_net_return: -0.0488, ex_post_portfolio_beta: -0.0471, period_hit_rate: 0.4468 },
+      quality_pead_eqw: { cs_ic_mean: 0.0145, cs_ic_nw_tstat: 0.975, cs_ic_pvalue: 0.3297, annualized_net_sharpe: 0.223, annualized_net_return: 0.014, ex_post_portfolio_beta: -0.0337, period_hit_rate: 0.5319 },
+      fundamental_ridge_orth: { cs_ic_mean: 0.0072, cs_ic_nw_tstat: 0.473, cs_ic_pvalue: 0.6365, annualized_net_sharpe: -0.029, annualized_net_return: -0.0018, ex_post_portfolio_beta: 0.0078, period_hit_rate: 0.5213 },
+      quant_ridge_orth: { cs_ic_mean: 0.0244, cs_ic_nw_tstat: 1.87, cs_ic_pvalue: 0.0615, annualized_net_sharpe: 0.603, annualized_net_return: 0.0334, ex_post_portfolio_beta: 0.0451, period_hit_rate: 0.5638 },
+      joint_ridge_orth: { cs_ic_mean: 0.012, cs_ic_nw_tstat: 1.026, cs_ic_pvalue: 0.3051, annualized_net_sharpe: 0.631, annualized_net_return: 0.0353, ex_post_portfolio_beta: 0.0533, period_hit_rate: 0.5745 },
+      joint_hgb_orth: { cs_ic_mean: 0.024, cs_ic_nw_tstat: 2.441, cs_ic_pvalue: 0.0146, annualized_net_sharpe: 0.188, annualized_net_return: 0.0091, ex_post_portfolio_beta: 0.0461, period_hit_rate: 0.5426 }
+    },
+    selected_model: {
+      name: "capm-vasicek-joint_ridge_orth-10y-v2",
+      family: "joint_ridge_orth",
+      feature_mode: "quant_fundamental",
+      n_features: 25,
+      empirical_bayes_shrinkage_factor: 0.5,
+      statistically_significant_at_95pct: false,
+      oos_metrics: { cs_ic_mean: 0.012, cs_ic_nw_tstat: 1.026, cs_ic_pvalue: 0.3051, annualized_net_sharpe: 0.631, annualized_net_return: 0.0353, period_hit_rate: 0.5745 },
+      top_feature_weights: [
+        { feature: "ann_total_vol", weight: 0.000475 },
+        { feature: "revenue_yoy", weight: 0.000475 },
+        { feature: "vol_trend_21_60", weight: 0.000449 },
+        { feature: "return_skew_60d", weight: -0.000424 },
+        { feature: "neg_sloan_accruals", weight: 0.000312 },
+        { feature: "r_squared", weight: -0.000281 },
+        { feature: "capm_resid_mom_120d", weight: 0.000258 },
+        { feature: "gross_profitability", weight: 0.000238 }
+      ]
+    }
   }
 };

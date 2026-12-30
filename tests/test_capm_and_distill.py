@@ -77,7 +77,17 @@ def test_runtime_capm_model_loads_and_predicts_zero_torch() -> None:
     assert sig.ci_lower < sig.predicted_alpha < sig.ci_upper
     assert 0.0 <= sig.confidence <= 1.0
     assert sig.metadata["runtime"] == "numpy_zero_torch"
+    assert sig.metadata["has_sec_fundamentals"] is True
     assert capm.beta == round(est.vasicek_beta, 4)
+
+    sig_unseen, _, _ = model.predict(
+        ticker="UNSEEN.NS",
+        as_of=as_of,
+        asset_series=a_series,
+        bench_series=b_series,
+    )
+    assert sig_unseen.metadata["has_sec_fundamentals"] is False
+    assert sig_unseen.ci_lower < sig_unseen.predicted_alpha < sig_unseen.ci_upper
 
 
 def test_fastembed_provider_status_and_factory() -> None:

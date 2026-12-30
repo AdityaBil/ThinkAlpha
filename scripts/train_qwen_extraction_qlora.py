@@ -86,45 +86,51 @@ def evaluate_model(model: Any, tokenizer: Any, test_rows: list[dict[str, Any]], 
     import torch
 
     model.eval()
+    prev_use_cache = getattr(model.config, "use_cache", None)
+    model.config.use_cache = True
     json_ok = 0
     tp = fp = fn = 0
     total_valid = total_invalid = 0
     neg_total = neg_correct = 0
     latencies: list[float] = []
 
-    for row in test_rows:
-        prompt_msgs = row["messages"][:2]
-        gold_items = row.get("triplets", [])
-        gold_set, _, _ = triplet_set(gold_items)
+    try:
+        for row in test_rows:
+            prompt_msgs = row["messages"][:2]
+            gold_items = row.get("triplets", [])
+            gold_set, _, _ = triplet_set(gold_items)
 
-        text = tokenizer.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
-        inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=2048).to(model.device)
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            out_ids = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tokenizer.eos_token_id,
-            )
-        latencies.append(time.perf_counter() - t0)
-        gen = tokenizer.decode(out_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True)
-        parsed, ok = parse_json_array(gen)
-        if ok and parsed is not None:
-            json_ok += 1
-            pred_set, v_cnt, inv_cnt = triplet_set(parsed)
-        else:
-            pred_set, v_cnt, inv_cnt = set(), 0, 1
-        total_valid += v_cnt
-        total_invalid += inv_cnt
+            text = tokenizer.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
+            inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=2048).to(model.device)
+            t0 = time.perf_counter()
+            with torch.no_grad():
+                out_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            latencies.append(time.perf_counter() - t0)
+            gen = tokenizer.decode(out_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True)
+            parsed, ok = parse_json_array(gen)
+            if ok and parsed is not None:
+                json_ok += 1
+                pred_set, v_cnt, inv_cnt = triplet_set(parsed)
+            else:
+                pred_set, v_cnt, inv_cnt = set(), 0, 1
+            total_valid += v_cnt
+            total_invalid += inv_cnt
 
-        tp += len(pred_set & gold_set)
-        fp += len(pred_set - gold_set)
-        fn += len(gold_set - pred_set)
-        if not gold_set:
-            neg_total += 1
-            if not pred_set:
-                neg_correct += 1
+            tp += len(pred_set & gold_set)
+            fp += len(pred_set - gold_set)
+            fn += len(gold_set - pred_set)
+            if not gold_set:
+                neg_total += 1
+                if not pred_set:
+                    neg_correct += 1
+    finally:
+        if prev_use_cache is not None:
+            model.config.use_cache = prev_use_cache
 
     prec = tp / max(tp + fp, 1)
     rec = tp / max(tp + fn, 1)

@@ -15,6 +15,7 @@ import {
   createHorizonPillHtml,
   renderCalibrationChart,
   renderConfidenceGauge,
+  renderModelCard,
   renderOutcomesDotPlot,
   renderSampleSizeGauge,
   renderSignalLegend,
@@ -28,6 +29,8 @@ const appState = {
   currentResearch: null,
   signals: [],
   backtest: null,
+  modelCard: null,
+  modelCardOffline: false,
   isLiveBackend: false,
   isSample: true,
   activeView: 'overview',
@@ -81,7 +84,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('research-cutoff')?.addEventListener('change', updateCutoffHint);
 
   await checkBackendStatus();
-  await Promise.all([refreshCorpus(), loadSampleData(false)]);
+  await Promise.all([refreshCorpus(), refreshModelCard(), loadSampleData(false)]);
 });
 
 function bindBannerDismiss() {
@@ -495,6 +498,31 @@ async function checkBackendStatus() {
   }
 }
 
+async function refreshModelCard() {
+  let payload = null;
+  let offline = false;
+  if (appState.isLiveBackend) {
+    try {
+      const response = await fetch('/model/card');
+      if (response.ok) {
+        const data = await response.json();
+        if (data && data.status === 'available' && data.alpha_benchmark_oos) {
+          payload = data;
+        }
+      }
+    } catch {
+      // fall through to offline snapshot
+    }
+  }
+  if (!payload && SAMPLE_DATA.modelCard) {
+    payload = SAMPLE_DATA.modelCard;
+    offline = true;
+  }
+  appState.modelCard = payload;
+  appState.modelCardOffline = offline;
+  renderModelCard(document.getElementById('model-card-container'), payload, { isOfflineFallback: offline });
+}
+
 async function refreshCorpus() {
   if (!appState.isLiveBackend) {
     renderCorpus();
@@ -845,6 +873,9 @@ function renderValidation() {
   renderCalibrationChart(document.getElementById('calibration-chart-container'), buckets);
   const outcomes = report.outcomes || [];
   renderOutcomesDotPlot(document.getElementById('outcomes-list'), outcomes);
+  renderModelCard(document.getElementById('model-card-container'), appState.modelCard || SAMPLE_DATA.modelCard || null, {
+    isOfflineFallback: appState.modelCard ? appState.modelCardOffline : true,
+  });
 }
 
 function renderTrail(trail) {

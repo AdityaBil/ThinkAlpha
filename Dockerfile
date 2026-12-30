@@ -36,6 +36,7 @@ COPY migrations ./migrations
 COPY data/universe.json ./data/universe.json
 COPY data/models/alpha_model_card.json ./models_baked/alpha_model_card.json
 COPY data/models/alpha_model_weights.npz ./models_baked/alpha_model_weights.npz
+COPY data/models/fundamental_snapshot.json ./models_baked/fundamental_snapshot.json
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 RUN pip install --upgrade pip \

@@ -530,3 +530,216 @@ export function bindEvidenceInteractions(root = document) {
     });
   });
 }
+
+/**
+ * Renders the public CAPM & Walk-Forward Alpha Model Card from GET /model/card
+ * (or offline snapshot fallback when disconnected).
+ */
+export function renderModelCard(containerEl, payload, { isOfflineFallback = false } = {}) {
+  if (!containerEl) return;
+  if (!payload || payload.status === 'not_available' || !payload.alpha_benchmark_oos) {
+    containerEl.innerHTML = createEmptyIllustrationHtml(
+      'calibration',
+      'Model card not generated yet',
+      'Run scripts/benchmark_capm_models.py to generate alpha_model_card.json and expose /model/card.',
+    );
+    return;
+  }
+
+  const sel = payload.selected_model || {};
+  const ds = payload.dataset || {};
+  const betaBench = payload.beta_forecast_benchmark || {};
+  const alphaTable = payload.alpha_benchmark_oos || {};
+  const meth = payload.methodology || {};
+  const isSig = Boolean(sel.statistically_significant_at_95pct);
+  const selMetrics = sel.oos_metrics || {};
+
+  // Best beta forecast by R2
+  const betaEntries = Object.entries(betaBench);
+  const bestBeta = betaEntries.reduce(
+    (best, cur) => (Number(cur[1]?.r2 ?? -999) > Number(best?.[1]?.r2 ?? -999) ? cur : best),
+    betaEntries[0] || null,
+  );
+  const bestBetaLabel = bestBeta ? bestBeta[0].replace(/_/g, ' ') : '—';
+  const bestBetaR2 = bestBeta ? Number(bestBeta[1]?.r2 ?? 0) : 0;
+
+  const icMean = Number(selMetrics.cs_ic_mean ?? 0);
+  const icT = Number(selMetrics.cs_ic_nw_tstat ?? 0);
+  const sign = (v) => (v > 0 ? '+' : '');
+  const shrink = Number(sel.empirical_bayes_shrinkage_factor ?? 1);
+  const runtimeText = payload.runtime_loaded === false ? 'not loaded' : 'active (zero-PyTorch)';
+
+  const sourceBadge = isOfflineFallback ? 'Offline snapshot' : 'Live /model/card';
+  const statusClass = isSig ? 'mc-stamp--sig' : 'mc-stamp--damped';
+  const statusLabel = isSig ? 'SIG @ 95% (|t| ≥ 1.96)' : `EB-damped ×${shrink.toFixed(2)}`;
+
+  const betaRows = betaEntries
+    .map(([name, st]) => {
+      const r2 = Number(st?.r2 ?? 0);
+      const barPct = Math.min(100, Math.max(2, Math.abs(r2) * 180));
+      const isBest = bestBeta && bestBeta[0] === name;
+      return `
+        <tr class="${isBest ? 'is-selected' : ''}">
+          <td>${escapeHtml(name.replace(/_/g, ' '))}${isBest ? '<span class="mc-sig-pill sel">BEST</span>' : ''}</td>
+          <td>${escapeHtml(Number(st?.rmse ?? 0).toFixed(4))}</td>
+          <td>${escapeHtml(Number(st?.mae ?? 0).toFixed(4))}</td>
+          <td>
+            <span class="mc-r2-cell">
+              <span class="mc-r2-bar" aria-hidden="true"><span class="mc-r2-fill ${r2 < 0 ? 'neg' : ''}" style="width:${barPct.toFixed(1)}%"></span></span>
+              <span class="${r2 >= 0 ? 'positive' : 'negative'}">${sign(r2)}${r2.toFixed(4)}</span>
+            </span>
+          </td>
+          <td>${sign(Number(st?.corr ?? 0))}${Number(st?.corr ?? 0).toFixed(4)}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const alphaEntries = Object.entries(alphaTable);
+  const alphaRows = alphaEntries
+    .map(([name, st]) => {
+      const ic = Number(st?.cs_ic_mean ?? 0);
+      const tstat = Number(st?.cs_ic_nw_tstat ?? 0);
+      const pval = Number(st?.cs_ic_pvalue ?? 1);
+      const sharpe = Number(st?.annualized_net_sharpe ?? 0);
+      const annNet = Number(st?.annualized_net_return ?? 0) * 100;
+      const hit = Number(st?.period_hit_rate ?? 0) * 100;
+      const beta = Number(st?.ex_post_portfolio_beta ?? 0);
+      const rowSig = ic > 0 && Math.abs(tstat) >= 1.96;
+      const isSel = sel.family === name;
+      const cls = [isSel ? 'is-selected' : '', rowSig ? 'is-sig' : ''].filter(Boolean).join(' ');
+      const pill = rowSig
+        ? '<span class="mc-sig-pill sig">SIG</span>'
+        : isSel
+          ? '<span class="mc-sig-pill sel">LIVE</span>'
+          : '';
+      return `
+        <tr class="${cls}">
+          <td>${escapeHtml(name.replace(/_/g, ' '))}${pill}</td>
+          <td class="${ic > 0 ? 'positive' : ic < 0 ? 'negative' : ''}">${sign(ic)}${ic.toFixed(4)}</td>
+          <td class="${rowSig ? 'positive' : Math.abs(tstat) >= 1.96 && ic < 0 ? 'negative' : ''}">${sign(tstat)}${tstat.toFixed(2)}</td>
+          <td>${pval.toFixed(3)}</td>
+          <td class="${sharpe > 0 ? 'positive' : sharpe < 0 ? 'negative' : ''}">${sign(sharpe)}${sharpe.toFixed(2)}</td>
+          <td class="${annNet > 0 ? 'positive' : annNet < 0 ? 'negative' : ''}">${sign(annNet)}${annNet.toFixed(1)}%</td>
+          <td>${sign(beta)}${beta.toFixed(2)}</td>
+          <td>${hit.toFixed(1)}%</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const topWeights = (sel.top_feature_weights || []).slice(0, 8);
+  const weightChips = topWeights.length
+    ? topWeights
+        .map((w) => {
+          const val = Number(w.weight ?? 0);
+          return `<span class="mc-weight-chip ${val >= 0 ? 'pos' : 'neg'}">${escapeHtml(w.feature)}: <strong>${sign(val)}${val.toFixed(5)}</strong></span>`;
+        })
+        .join('')
+    : '';
+
+  const singleAudit = Object.entries(payload.single_factor_audit || {});
+  const auditHighlights = singleAudit
+    .filter(([k]) => ['revenue_yoy', 'neg_sloan_accruals', 'gross_profitability', 'eps_sue_same_filing', 'sue_ni_yoy', 'mom_12_1_resid'].includes(k))
+    .map(([name, st]) => {
+      const ic = Number(st?.cs_ic_mean ?? 0);
+      const t = Number(st?.cs_ic_nw_tstat ?? 0);
+      const aT = Number(st?.ex_post_alpha_nw_tstat ?? 0);
+      const isStrong = (ic > 0 && Math.abs(t) >= 1.96) || Math.abs(aT) >= 1.96;
+      return `<span class="mc-weight-chip ${ic >= 0 ? 'pos' : 'neg'}">${escapeHtml(name)}: <strong>IC ${sign(ic)}${ic.toFixed(3)} (t=${sign(t)}${t.toFixed(2)}${isStrong ? '★' : ''})</strong></span>`;
+    })
+    .join('');
+
+  const spanText =
+    ds.start_date && ds.end_date ? `${escapeHtml(ds.start_date)} → ${escapeHtml(ds.end_date)}` : '—';
+  const sampleText = `${Number(ds.total_samples || 0).toLocaleString()} obs · ${escapeHtml(ds.tickers_used ?? '—')} tickers`;
+  const limitationHtml = meth.universe_limitation
+    ? `<p class="mc-caveat"><strong>Disclosure:</strong> ${escapeHtml(meth.universe_limitation)}</p>`
+    : '';
+  const betaNoteHtml = payload.beta_panel_note
+    ? `<p class="mc-caveat">${escapeHtml(payload.beta_panel_note)}</p>`
+    : '';
+
+  containerEl.innerHTML = `
+    <div class="model-card-head">
+      <div>
+        <p class="eyebrow">Quantitative benchmark · /model/card</p>
+        <h3>CAPM &amp; Walk-Forward Alpha Model Card</h3>
+        <p class="model-card-sub">Strict point-in-time evaluation — Vasicek/Blume beta, purged folds, Newey-West HAC t-stats, net of round-trip costs.</p>
+      </div>
+      <div class="model-card-badges">
+        <span class="mc-stamp ${statusClass}">${escapeHtml(statusLabel)}</span>
+        <span class="mc-stamp mc-stamp--source">${escapeHtml(sourceBadge)}</span>
+      </div>
+    </div>
+
+    <div class="model-card-summary">
+      <div class="mc-stat">
+        <span>Selected runtime model</span>
+        <strong>${escapeHtml(sel.name || '—')}</strong>
+        <small>${escapeHtml(sel.feature_mode || '—')} · ${escapeHtml(sel.n_features ?? '—')} features · ${escapeHtml(runtimeText)}</small>
+      </div>
+      <div class="mc-stat">
+        <span>Best forward beta R²</span>
+        <strong class="${bestBetaR2 >= 0 ? 'positive' : 'negative'}">${sign(bestBetaR2)}${bestBetaR2.toFixed(4)}</strong>
+        <small>${escapeHtml(bestBetaLabel)} (vs const 1.0)</small>
+      </div>
+      <div class="mc-stat">
+        <span>OOS CS IC (NW t-stat)</span>
+        <strong class="${icMean > 0 && Math.abs(icT) >= 1.96 ? 'positive' : icMean < 0 ? 'negative' : ''}">${sign(icMean)}${icMean.toFixed(4)}</strong>
+        <small>t = ${sign(icT)}${icT.toFixed(2)} · p = ${Number(selMetrics.cs_ic_pvalue ?? 1).toFixed(4)}</small>
+      </div>
+      <div class="mc-stat">
+        <span>Benchmark span</span>
+        <strong>${spanText}</strong>
+        <small>${sampleText} · ${(payload.folds || []).length} folds</small>
+      </div>
+    </div>
+
+    <div class="model-card-grid">
+      <section class="paper-card mc-panel">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Part A · Systematic risk</p>
+            <h3>Forward beta forecast (t → t+21)</h3>
+          </div>
+        </div>
+        <div class="mc-table-wrap">
+          <table class="mc-table">
+            <thead>
+              <tr><th>Estimator</th><th>RMSE</th><th>MAE</th><th>R²</th><th>Corr</th></tr>
+            </thead>
+            <tbody>${betaRows}</tbody>
+          </table>
+        </div>
+        ${betaNoteHtml}
+      </section>
+
+      <section class="paper-card mc-panel">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Part B · Pure stock selection</p>
+            <h3>OOS walk-forward alpha ladder</h3>
+          </div>
+        </div>
+        <div class="mc-table-wrap">
+          <table class="mc-table">
+            <thead>
+              <tr><th>Model</th><th>CS IC</th><th>NW t</th><th>p-val</th><th>Net Shp</th><th>Ann Net</th><th>β_p</th><th>Hit%</th></tr>
+            </thead>
+            <tbody>${alphaRows}</tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <div class="mc-notes">
+      <p><strong>Target:</strong> ${escapeHtml(meth.target || 'CAPM Jensen alpha')}</p>
+      <p><strong>Validation &amp; costs:</strong> ${escapeHtml(meth.validation || '')} ${meth.portfolio ? `· ${escapeHtml(meth.portfolio)}` : ''}</p>
+      <p><strong>Runtime note:</strong> ${escapeHtml(meth.runtime_serving || 'Pure NumPy dot product (<2 ms)')}</p>
+      ${auditHighlights ? `<div class="mc-weights-row"><span style="font-family:var(--mono);font-size:9px;font-weight:700;text-transform:uppercase;color:var(--muted);margin-right:4px">10y SEC factors:</span>${auditHighlights}</div>` : ''}
+      ${weightChips ? `<div class="mc-weights-row"><span style="font-family:var(--mono);font-size:9px;font-weight:700;text-transform:uppercase;color:var(--muted);margin-right:4px">Top weights:</span>${weightChips}</div>` : ''}
+      ${limitationHtml}
+    </div>
+  `;
+}
