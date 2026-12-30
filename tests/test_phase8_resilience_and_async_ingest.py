@@ -462,3 +462,188 @@ def test_decompose_and_report_writer_transient_fallbacks():
     assert "Data center revenue rose sharply." in out.report_markdown
     assert "assembled from extracted findings" in out.report_markdown
 
+
+def test_gemini_skips_cooled_initial_model_and_retries_transient_503(monkeypatch):
+    import time
+
+    class _InternalServerError(Exception):
+        pass
+
+    class _NotFoundError(Exception):
+        pass
+
+    class _RateLimitError(Exception):
+        pass
+
+    attempts: list[str] = []
+    sleeps: list[float] = []
+    state = {"round": 0}
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat))
+            self.models = SimpleNamespace(
+                list=lambda: SimpleNamespace(
+                    data=[
+                        SimpleNamespace(id="models/gemini-3.8-flash"),
+                        SimpleNamespace(id="models/gemini-3.5-flash-lite"),
+                    ]
+                )
+            )
+
+        def _create_chat(self, **kwargs):
+            m = kwargs["model"]
+            attempts.append(m)
+            # First call: every model 503s on pass 1, then recovers on pass 2 retry wave.
+            if state["round"] == 1:
+                if len(attempts) <= 7:
+                    raise _InternalServerError("Error code: 503 - model is overloaded")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="recovered-on-retry", tool_calls=[]))],
+                    usage=SimpleNamespace(total_tokens=11),
+                )
+            # Second scenario: initial model is cooled; healthy sibling responds on first call.
+            if m == "gemini-3.5-flash-lite":
+                raise _InternalServerError("Error code: 503 - model is overloaded")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="skipped-cooled", tool_calls=[]))],
+                usage=SimpleNamespace(total_tokens=6),
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            OpenAI=_FakeOpenAI,
+            NotFoundError=_NotFoundError,
+            RateLimitError=_RateLimitError,
+            APIConnectionError=_InternalServerError,
+            InternalServerError=_InternalServerError,
+            APITimeoutError=_InternalServerError,
+        ),
+    )
+
+    s = Settings(
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        gemini_api_key="gm-key",
+        llm_timeout_seconds=18.0,
+    )
+    llm = get_llm(s)
+
+    # 1. Transient 503 sweep recovers via single short jittered retry wave
+    state["round"] = 1
+    r1 = llm.complete("recover")
+    assert r1.text == "recovered-on-retry"
+    assert len(sleeps) == 1
+    assert 0.8 <= sleeps[0] <= 1.3
+
+    # 2. If configured initial model is cooled down, next call skips it immediately
+    state["round"] = 2
+    attempts.clear()
+    sleeps.clear()
+    llm2 = get_llm(s)
+    llm2._cooldowns["gemini-3.5-flash-lite"] = time.monotonic() + 90.0  # type: ignore[attr-defined]
+    r2 = llm2.complete("skip")
+    assert r2.text == "skipped-cooled"
+    assert attempts == ["gemini-3.8-flash"]
+    assert sleeps == []
+
+
+def test_gemini_fallback_interleaves_tiers_skips_404_budget_and_summarizes_errors(monkeypatch):
+    import time
+
+    from alpha.llm import _call_openai_with_gemini_fallback
+
+    class _InternalServerError(Exception):
+        pass
+
+    class _NotFoundError(Exception):
+        pass
+
+    class _RateLimitError(Exception):
+        pass
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setitem(
+        sys.modules,
+        "openai",
+        SimpleNamespace(
+            NotFoundError=_NotFoundError,
+            RateLimitError=_RateLimitError,
+            APIConnectionError=_InternalServerError,
+            InternalServerError=_InternalServerError,
+            APITimeoutError=_InternalServerError,
+        ),
+    )
+
+    # 1. Extra discovered flash models must not crowd out flash-lite/pro; 404s don't consume capacity cap.
+    seen: list[str] = []
+    discovered = [
+        "gemini-4.9-flash",
+        "gemini-4.8-flash",
+        "gemini-4.7-flash",
+        "gemini-4.6-flash",
+        "gemini-4.5-flash",
+        "gemini-4.4-flash",
+        "gemini-4.0-flash-lite",
+        "gemini-4.0-pro",
+    ]
+
+    def _call_diverse(model_name: str):
+        seen.append(model_name)
+        if model_name == "gemini-4.0-flash-lite":
+            return "lite-hit"
+        if model_name in ("gemini-4.9-flash", "gemini-4.8-flash"):
+            raise _NotFoundError("Error code: 404 - not found")
+        raise _InternalServerError("Error code: 503 - overloaded")
+
+    res, chosen = _call_openai_with_gemini_fallback(
+        _call_diverse,
+        provider="gemini",
+        initial_model="gemini-3.5-flash-lite",
+        fallback_models=("gemini-3.5-flash-lite",),
+        client=None,
+        kind="llm",
+        max_retries=0,
+        max_fallback_attempts=3,
+        max_total_seconds=90.0,
+        discover_fn=lambda: discovered,
+    )
+    assert res == "lite-hit"
+    assert chosen == "gemini-4.0-flash-lite"
+    # Order: initial, 4.9-flash (404), 4.0-flash-lite (tier 1 interleaved -> HIT!)
+    assert seen == ["gemini-3.5-flash-lite", "gemini-4.9-flash", "gemini-4.0-flash-lite"]
+
+    # 2. Primary error prefers 503 over trailing 404 and includes compact model summary
+    def _call_mixed(model_name: str):
+        if model_name == "gemini-3.5-flash-lite":
+            raise _InternalServerError("Error code: 503 - overloaded")
+        raise _NotFoundError("Error code: 404 - not found")
+
+    with pytest.raises(_InternalServerError) as exc_info:
+        _call_openai_with_gemini_fallback(
+            _call_mixed,
+            provider="gemini",
+            initial_model="gemini-3.5-flash-lite",
+            fallback_models=("gemini-3.5-flash-lite", "gemini-3.8-flash"),
+            client=None,
+            kind="llm",
+            max_retries=0,
+            max_fallback_attempts=2,
+            max_total_seconds=5.0,  # skip retry pass
+            discover_fn=lambda: [],
+        )
+    msg = format_provider_error(exc_info.value)
+    assert "HTTP 503" in msg
+    assert "gemini-3.5-flash-lite: 503" in msg
+    assert "gemini-3.8-flash: 404" in msg
+
+    # 3. Single non-Gemini 503 does not claim fallback models were tried
+    plain_msg = format_provider_error(_InternalServerError("Error code: 503"))
+    assert "fallback" not in plain_msg.lower()
+    assert "overloaded" in plain_msg.lower()
+
+

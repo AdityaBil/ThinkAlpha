@@ -38,6 +38,7 @@ const appState = {
   activeIngestJobId: null,
   trackerError: false,
   trackerDismissed: false,
+  lastResearchStage: 'checking',
 };
 
 let initialSamplePromise = null;
@@ -664,6 +665,7 @@ async function runResearch(ticker, cutoff, question) {
   let failed = false;
   appState.trackerError = false;
   appState.trackerDismissed = false;
+  appState.lastResearchStage = 'checking';
   tracker.hidden = false;
   tracker.classList.remove('error');
   if (dismiss) dismiss.hidden = true;
@@ -697,7 +699,7 @@ async function runResearch(ticker, cutoff, question) {
       err instanceof Error && err.message && err.message !== 'Failed to fetch'
         ? err.message
         : 'Could not reach the backend server. Check that the service is running and try again.';
-    setTracker('Research failed', message, 'checking', 'error');
+    setTracker('Research failed', message, appState.lastResearchStage || 'checking', 'error');
     syncTrackerVisibility();
   } finally {
     if (!failed) tracker.hidden = true;
@@ -734,6 +736,9 @@ async function pollResearch(jobId) {
 }
 
 function setTracker(title, copy, stageKey = 'checking', state = 'running') {
+  if (state === 'running' && stageKey && stageKey !== 'error' && stageKey !== 'queued') {
+    appState.lastResearchStage = stageKey;
+  }
   document.getElementById('tracker-status-label').textContent = title;
   document.getElementById('tracker-subtext').textContent = copy;
   updatePipelinePlotter(document.getElementById('research-plotter'), 'research', stageKey, state);
