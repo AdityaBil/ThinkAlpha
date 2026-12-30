@@ -992,6 +992,27 @@ def cleanup_jobs() -> dict:
     return {"purged_expired_jobs": purged}
 
 
+@app.get("/model/card")
+def get_model_card() -> dict[str, Any]:
+    """Public read-only CAPM & walk-forward alpha benchmark model card."""
+    from alpha.models.runtime_inference import load_model_card
+
+    settings = get_settings()
+    card = load_model_card(Path(settings.capm_model_card_path))
+    if card is None:
+        return {
+            "status": "not_available",
+            "message": "Run scripts/benchmark_capm_models.py to generate alpha_model_card.json.",
+            "runtime_loaded": pipeline.runtime_capm_model is not None,
+        }
+    return {
+        "status": "available",
+        "runtime_loaded": pipeline.runtime_capm_model is not None,
+        "ensemble_enabled": bool(settings.enable_ensemble),
+        **card,
+    }
+
+
 @app.post("/backtest", response_model=BacktestReport, dependencies=[Depends(require_api_key)])
 def backtest(signals: list[Signal]) -> BacktestReport:
     for s in signals:

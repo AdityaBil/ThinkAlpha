@@ -36,13 +36,23 @@ class Settings(BaseSettings):
 
     # --- embeddings ---
     embedding_provider: Literal[
-        "voyage", "openai", "gemini", "hashing", "sentence_transformers"
+        "voyage", "openai", "gemini", "hashing", "sentence_transformers", "fastembed"
     ] = "hashing"
     embedding_model: str = "voyage-finance-2"
     sentence_transformer_model: str = "all-MiniLM-L6-v2"
+    fastembed_model: str = "BAAI/bge-small-en-v1.5"
+    fastembed_cache_dir: str | None = None
     embedding_dim: int = 1024
     embedding_base_url: str | None = None
     voyage_api_key: str | None = None
+
+    # --- optional distilled extraction model (e.g. Qwen QLoRA behind OpenAI-compat endpoint) ---
+    extraction_provider: Literal["default", "openai_compat", "gemini", "echo"] = "default"
+    extraction_model: str | None = None
+    extraction_base_url: str | None = None
+    extraction_api_key: str | None = None
+    extraction_timeout_seconds: float = 20.0
+    extraction_fallback_to_default: bool = True
 
     # --- stores ---
     postgres_dsn: str = "postgresql+psycopg://alpha:alpha@localhost:5432/alpha"
@@ -83,6 +93,8 @@ class Settings(BaseSettings):
     enable_ensemble: bool = False
     ensemble_quant_weight: float = 0.5
     model_checkpoint_path: str | None = None
+    capm_model_card_path: str = str(ROOT / "data" / "models" / "alpha_model_card.json")
+    capm_model_weights_path: str = str(ROOT / "data" / "models" / "alpha_model_weights.npz")
 
     # --- validation ---
     min_signal_confidence: float = 0.35

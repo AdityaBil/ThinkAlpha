@@ -23,6 +23,7 @@ prices = ["yfinance>=0.2.40"]
 store = ["psycopg[binary]>=3.1", "pgvector>=0.2.5"]
 orchestration = ["prefect>=2.19"]
 dl = ["torch>=2.2", "sentence-transformers>=3.0", "transformers>=4.40"]
+embed_local = ["fastembed>=0.3.6"]
 ml = ["scikit-learn>=1.4"]
 dev = ["pytest>=8.2", "ruff>=0.4", "mypy>=1.10"]
 all = [
@@ -78,3 +79,4 @@ module = [
     "pgvector.*",
 ]
 ignore_missing_imports = true
+

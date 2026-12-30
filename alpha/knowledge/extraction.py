@@ -14,7 +14,8 @@ import re
 import time
 from collections.abc import Callable
 
-from alpha.llm import LLM, ProviderUnavailableError, format_provider_error, get_llm
+from alpha.config import Settings, get_settings
+from alpha.llm import LLM, LLMResponse, ProviderUnavailableError, format_provider_error, get_llm
 from alpha.schemas import (
     Chunk,
     ExtractionResult,
@@ -76,9 +77,77 @@ def is_extraction_worthy(chunk: Chunk) -> bool:
     return len(_SIGNAL_TERMS.findall(chunk.text)) >= 2
 
 
+class _OpenAICompatExtractionLLM:
+    """Lightweight OpenAI-compatible client for a hosted distilled Qwen QLoRA endpoint."""
+
+    def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 20.0) -> None:
+        from openai import OpenAI
+
+        self.model = model
+        self.base_url = base_url
+        self._client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY", timeout=timeout)
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        tools: list[dict] | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        res = self._client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=0.0,
+            max_tokens=max_tokens or 1024,
+        )
+        choice = res.choices[0].message.content or ""
+        usage = getattr(res, "usage", None)
+        tokens = int(getattr(usage, "total_tokens", 0) or 0)
+        return LLMResponse(text=choice, tokens=tokens)
+
+
+def build_extraction_llm(settings: Settings | None, default_llm: LLM) -> tuple[LLM, LLM | None]:
+    """Return (primary_llm, fallback_llm) for RelationExtractor based on config."""
+    s = settings or get_settings()
+    provider = getattr(s, "extraction_provider", "default")
+    if provider == "default" or not provider:
+        return default_llm, None
+    if provider == "echo":
+        from alpha.llm import EchoLLM
+
+        return EchoLLM(), default_llm if getattr(s, "extraction_fallback_to_default", True) else None
+    if provider == "openai_compat":
+        base_url = (getattr(s, "extraction_base_url", None) or "").strip()
+        model = (getattr(s, "extraction_model", None) or "").strip()
+        if not base_url or not model:
+            log_event(
+                logger,
+                logging.WARNING,
+                "extraction_provider_incomplete",
+                message="ALPHA_EXTRACTION_PROVIDER=openai_compat missing base_url or model; using default LLM.",
+            )
+            return default_llm, None
+        api_key = (getattr(s, "extraction_api_key", None) or "").strip() or "EMPTY"
+        timeout = float(getattr(s, "extraction_timeout_seconds", 20.0))
+        try:
+            primary = _OpenAICompatExtractionLLM(base_url=base_url, model=model, api_key=api_key, timeout=timeout)
+            fallback = default_llm if getattr(s, "extraction_fallback_to_default", True) else None
+            return primary, fallback
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "extraction_provider_init_failed", error=str(exc))
+            return default_llm, None
+    return default_llm, None
+
+
 class RelationExtractor:
-    def __init__(self, llm: LLM | None = None) -> None:
+    def __init__(self, llm: LLM | None = None, fallback_llm: LLM | None = None) -> None:
         self.llm = llm or get_llm()
+        self.fallback_llm = fallback_llm
         self.last_warning: str | None = None
         self.last_completed_calls: int = 0
         self.last_skipped_calls: int = 0
@@ -89,7 +158,18 @@ class RelationExtractor:
             company=company or chunk.meta.ticker or "the filing company",
             text=chunk.text[:6000],
         )
-        raw = self.llm.complete(prompt, system=SYSTEM).json(default=[])
+        try:
+            raw = self.llm.complete(prompt, system=SYSTEM).json(default=[])
+        except Exception as exc:
+            if self.fallback_llm is None:
+                raise
+            log_event(
+                logger,
+                logging.WARNING,
+                "extraction_primary_failed_falling_back",
+                error=format_provider_error(exc),
+            )
+            raw = self.fallback_llm.complete(prompt, system=SYSTEM).json(default=[])
         if not isinstance(raw, list):
             return ExtractionResult()
 

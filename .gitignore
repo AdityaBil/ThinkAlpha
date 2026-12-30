@@ -22,3 +22,9 @@ data/rag_features.jsonl
 .mypy_cache/
 frontend/node_modules/
 *.egg-info/
+
+# Allow compact zero-PyTorch CAPM runtime artifacts for Render Docker builds
+!data/models/
+data/models/*
+!data/models/alpha_model_card.json
+!data/models/alpha_model_weights.npz

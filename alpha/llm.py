@@ -858,9 +858,14 @@ def check_provider_status(settings: Settings | None = None) -> dict[str, Any]:
     if s.embedding_provider == "hashing":
         emb_status = "demo"
         emb_available = True
+    elif s.embedding_provider == "fastembed":
+        emb_status = "operational"
+        emb_available = True
+        emb_model = getattr(s, "fastembed_model", None) or "BAAI/bge-small-en-v1.5"
     elif s.embedding_provider in ("sentence_transformers", "sentence-transformers"):
         emb_status = "operational"
         emb_available = True
+        emb_model = getattr(s, "sentence_transformer_model", None) or "all-MiniLM-L6-v2"
     elif s.embedding_provider in ("voyage", "openai", "gemini"):
         emb_key_map = {
             "voyage": s.voyage_api_key,
@@ -1036,6 +1041,9 @@ class HashingEmbedder:
 
 def get_embedder(settings: Settings | None = None, fail_fast: bool = True) -> Embedder:
     s = settings or get_settings()
+    if s.embedding_provider == "fastembed":
+        from alpha.knowledge.embeddings import FastEmbedEmbedder
+        return FastEmbedEmbedder(s)
     if s.embedding_provider in ("sentence_transformers", "sentence-transformers"):
         from alpha.knowledge.embeddings import SentenceTransformerEmbedder
         return SentenceTransformerEmbedder(s)

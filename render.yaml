@@ -23,11 +23,23 @@ services:
       - key: ALPHA_GEMINI_API_KEY
         sync: false
       - key: ALPHA_EMBEDDING_PROVIDER
-        value: gemini
-      - key: ALPHA_EMBEDDING_MODEL
-        value: gemini-embedding-001
+        value: fastembed
+      - key: ALPHA_FASTEMBED_MODEL
+        value: BAAI/bge-small-en-v1.5
+      - key: ALPHA_FASTEMBED_CACHE_DIR
+        value: /app/fastembed_cache
       - key: ALPHA_EMBEDDING_DIM
-        value: "1024"
+        value: "384"
+      - key: ALPHA_CAPM_MODEL_CARD_PATH
+        value: /app/models_baked/alpha_model_card.json
+      - key: ALPHA_CAPM_MODEL_WEIGHTS_PATH
+        value: /app/models_baked/alpha_model_weights.npz
+      - key: ALPHA_ENABLE_ENSEMBLE
+        value: "true"
+      - key: ALPHA_EXTRACTION_PROVIDER
+        value: default
+      - key: ALPHA_EXTRACTION_FALLBACK_TO_DEFAULT
+        value: "true"
       - key: ALPHA_VECTOR_BACKEND
         value: memory
       - key: ALPHA_GRAPH_BACKEND

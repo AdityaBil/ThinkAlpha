@@ -17,22 +17,33 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Default extras keep the container compact (~350-500 MB) without multi-GB CUDA PyTorch.
-# Pass --build-arg ALPHA_EXTRAS="llm,prices,store,graph,pdf,ml,dl" if FinBERT / Two-Tower DL is enabled.
-ARG ALPHA_EXTRAS="llm,prices,store,graph,pdf,ml"
+# Default extras keep the container compact for Render Starter (512 MB RAM, CPU-only):
+# `embed_local` installs fastembed (ONNX INT8 BAAI/bge-small-en-v1.5, zero PyTorch!).
+# Pass --build-arg ALPHA_EXTRAS="llm,prices,store,graph,pdf,ml,embed_local,dl" if PyTorch DL is enabled.
+ARG ALPHA_EXTRAS="llm,prices,store,graph,pdf,ml,embed_local"
+
+# Bake read-only model artifacts & ONNX cache OUTSIDE /app/data so Render's persistent disk mount
+# at /app/data never shadows them on cold start.
+ENV FASTEMBED_CACHE_PATH=/app/fastembed_cache \
+    ALPHA_FASTEMBED_CACHE_DIR=/app/fastembed_cache \
+    ALPHA_CAPM_MODEL_CARD_PATH=/app/models_baked/alpha_model_card.json \
+    ALPHA_CAPM_MODEL_WEIGHTS_PATH=/app/models_baked/alpha_model_weights.npz
 
 COPY pyproject.toml README.md ./
 COPY alpha ./alpha
 COPY scripts ./scripts
 COPY migrations ./migrations
 COPY data/universe.json ./data/universe.json
+COPY data/models/alpha_model_card.json ./models_baked/alpha_model_card.json
+COPY data/models/alpha_model_weights.npz ./models_baked/alpha_model_weights.npz
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
 RUN pip install --upgrade pip \
     && pip install ".[${ALPHA_EXTRAS}]" \
+    && mkdir -p /app/data/prices /app/data/models /app/outputs /app/fastembed_cache \
+    && python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='BAAI/bge-small-en-v1.5', cache_dir='/app/fastembed_cache')" \
     && groupadd --system app \
     && useradd --system --gid app --home-dir /app app \
-    && mkdir -p /app/data/prices /app/data/models /app/outputs \
     && chown -R app:app /app
 
 USER app

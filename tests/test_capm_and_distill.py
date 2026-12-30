@@ -1,0 +1,155 @@
+"""Regression tests for CAPM runtime inference, FastEmbed wiring, and Qwen extraction fallback."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from alpha.config import Settings
+from alpha.knowledge.extraction import RelationExtractor, build_extraction_llm
+from alpha.llm import LLMResponse, check_provider_status, get_embedder
+from alpha.models.capm import (
+    capm_expected_return,
+    estimate_vasicek_beta,
+    jensen_alpha,
+    newey_west_alpha_test,
+)
+from alpha.models.runtime_inference import RuntimeCAPMAlphaModel
+from alpha.schemas import Chunk, ChunkMeta, DocType, SourceType
+
+
+def test_capm_math_and_vasicek_shrinkage() -> None:
+    rng = np.random.default_rng(7)
+    r_m = rng.normal(0.0004, 0.012, size=80)
+    r_f = 0.04 / 252.0
+    # True beta = 1.6 with idiosyncratic noise
+    r_i = r_f + 1.6 * (r_m - r_f) + rng.normal(0.0, 0.008, size=80)
+
+    est = estimate_vasicek_beta(r_i, r_m, r_f, prior_beta=1.0, prior_var=0.25)
+    assert est.ols_beta > 1.2
+    # Empirical-Bayes Vasicek & Blume betas must shrink noisy high beta toward 1.0
+    assert 1.0 <= est.vasicek_beta <= est.ols_beta
+    assert abs(est.blume_beta - ((2.0 / 3.0) * est.ols_beta + (1.0 / 3.0))) < 1e-6
+    assert 0.0 < est.shrinkage_weight <= 1.0
+
+    er = capm_expected_return(1.2, 0.09, 0.04)
+    assert abs(er - (0.04 + 1.2 * 0.05)) < 1e-9
+    ja = jensen_alpha(0.06, 0.03, 0.01, 1.5)
+    assert abs(ja - ((0.06 - 0.01) - 1.5 * (0.03 - 0.01))) < 1e-9
+
+    nw = newey_west_alpha_test(r_i - r_f, r_m - r_f)
+    assert 1.2 < nw["beta"] < 2.0
+    assert nw["r_squared"] > 0.5
+
+
+def test_runtime_capm_model_loads_and_predicts_zero_torch() -> None:
+    root = Path(__file__).resolve().parent.parent
+    card_p = root / "data" / "models" / "alpha_model_card.json"
+    weights_p = root / "data" / "models" / "alpha_model_weights.npz"
+    model = RuntimeCAPMAlphaModel.load(card_p, weights_p)
+    assert model is not None
+
+    # Synthetic 140-bar series purely for API smoke check
+    rng = np.random.default_rng(11)
+    start = date(2025, 1, 2)
+    dates = [start + timedelta(days=i) for i in range(180) if (start + timedelta(days=i)).weekday() < 5]
+    b_px, a_px = 100.0, 100.0
+    b_series, a_series = [], []
+    for d in dates:
+        rm = float(rng.normal(0.0003, 0.01))
+        ri = 1.15 * rm + float(rng.normal(0.0, 0.012))
+        b_px *= 1.0 + rm
+        a_px *= 1.0 + ri
+        b_series.append((d, b_px))
+        a_series.append((d, a_px))
+
+    as_of = datetime(dates[-1].year, dates[-1].month, dates[-1].day, 16, 0, tzinfo=timezone.utc)
+    sig, capm, est = model.predict(
+        ticker="AAPL",
+        as_of=as_of,
+        asset_series=a_series,
+        bench_series=b_series,
+    )
+    assert sig.ticker == "AAPL"
+    assert sig.ci_lower < sig.predicted_alpha < sig.ci_upper
+    assert 0.0 <= sig.confidence <= 1.0
+    assert sig.metadata["runtime"] == "numpy_zero_torch"
+    assert capm.beta == round(est.vasicek_beta, 4)
+
+
+def test_fastembed_provider_status_and_factory() -> None:
+    s = Settings(llm_provider="echo", embedding_provider="fastembed", fastembed_model="BAAI/bge-small-en-v1.5")
+    status = check_provider_status(s)
+    assert status["embeddings"]["provider"] == "fastembed"
+    assert status["embeddings"]["available"] is True
+    assert status["embeddings"]["model"] == "BAAI/bge-small-en-v1.5"
+    emb = get_embedder(s)
+    assert emb.dim == 384
+
+
+def test_extraction_provider_falls_back_cleanly() -> None:
+    class _BoomLLM:
+        def complete(self, *args, **kwargs):
+            raise RuntimeError("endpoint asleep")
+
+    class _FallbackLLM:
+        def complete(self, *args, **kwargs):
+            return LLMResponse(
+                text='[{"source":{"name":"Apple","label":"Company"},"relation":"customer_of","target":{"name":"TSMC","label":"Company"},"confidence":0.9}]'
+            )
+
+    extractor = RelationExtractor(llm=_BoomLLM(), fallback_llm=_FallbackLLM())
+    chunk = Chunk(
+        meta=ChunkMeta(
+            chunk_id="c1",
+            doc_id="d1",
+            ticker="AAPL",
+            source_type=SourceType.SEC_FILING,
+            doc_type=DocType.TEN_K,
+            as_of=datetime(2024, 8, 1, tzinfo=timezone.utc),
+            position=0,
+        ),
+        text="Apple relies on TSMC as a key semiconductor supplier and manufacturing partner.",
+    )
+    res = extractor.extract(chunk, company="Apple")
+    assert len(res.edges) == 1
+    assert res.edges[0].relation == "customer_of"
+
+    # Also verify default wiring returns (default_llm, None)
+    fb = _FallbackLLM()
+    p, f = build_extraction_llm(Settings(extraction_provider="default"), fb)
+    assert p is fb and f is None
+
+
+def test_model_card_endpoint_exposed() -> None:
+    from alpha.api.main import app
+
+    client = TestClient(app)
+    resp = client.get("/model/card")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "available"
+    assert "beta_forecast_benchmark" in body
+    assert "alpha_benchmark_oos" in body
+    assert body["runtime_loaded"] is True
+
+
+def test_extraction_distill_validator() -> None:
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root / "scripts"))
+    from build_extraction_dataset import validate_triplets
+
+    good = validate_triplets(
+        [
+            {"source": {"name": "Apple", "label": "Company"}, "relation": "supplier_to", "target": {"name": "Foxconn", "label": "Company"}, "confidence": 1.4},
+            {"source": {"name": "Apple", "label": "UnknownLabel"}, "relation": "supplier_to", "target": {"name": "X", "label": "Company"}},
+            {"source": {"name": "Apple", "label": "Company"}, "relation": "made_up_rel", "target": {"name": "X", "label": "Company"}},
+        ]
+    )
+    assert len(good) == 1
+    assert good[0]["confidence"] == 1.0

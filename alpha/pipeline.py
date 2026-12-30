@@ -22,10 +22,11 @@ from alpha.analysis.report import ReportWriter
 from alpha.config import Settings, get_settings
 from alpha.ingestion.sec import SECClient, SECFilingParser
 from alpha.knowledge.builder import IndexStats, KnowledgeBuilder
-from alpha.knowledge.extraction import RelationExtractor
+from alpha.knowledge.extraction import RelationExtractor, build_extraction_llm
 from alpha.knowledge.graph import KnowledgeGraph, get_graph
 from alpha.knowledge.vector_store import VectorStore, get_vector_store
 from alpha.llm import LLM, get_llm
+from alpha.models.runtime_inference import RuntimeCAPMAlphaModel
 from alpha.preprocessing.pipeline import Preprocessor
 from alpha.retrieval.bm25 import BM25Index
 from alpha.retrieval.hybrid import HybridRetriever
@@ -61,17 +62,22 @@ class AlphaPipeline:
     calibrator: ConfidenceCalibrator
     time_series_model: Any | None = None
     fusion_net: Any | None = None
+    runtime_capm_model: RuntimeCAPMAlphaModel | None = None
     corpus_store: Any | None = None
 
     @classmethod
     def build(cls, settings: Settings | None = None) -> AlphaPipeline:
         s = settings or get_settings()
         llm = get_llm(s)
+        ext_llm, ext_fallback = build_extraction_llm(s, llm)
         vector_store = get_vector_store(s)
         graph = get_graph(s)
         retriever = HybridRetriever(
             vector_store=vector_store, bm25=BM25Index(), graph=graph, settings=s
         )
+        card_p = Path(getattr(s, "capm_model_card_path", "data/models/alpha_model_card.json"))
+        weights_p = Path(getattr(s, "capm_model_weights_path", "data/models/alpha_model_weights.npz"))
+        runtime_model = RuntimeCAPMAlphaModel.load(card_p, weights_p)
         return cls(
             settings=s,
             llm=llm,
@@ -80,12 +86,13 @@ class AlphaPipeline:
             retriever=retriever,
             preprocessor=Preprocessor(s),
             knowledge=KnowledgeBuilder(
-                vector_store, graph, extractor=RelationExtractor(llm=llm)
+                vector_store, graph, extractor=RelationExtractor(llm=ext_llm, fallback_llm=ext_fallback)
             ),
             prices=CSVPriceProvider(s),
             calibrator=ConfidenceCalibrator(),
             time_series_model=None,
             fusion_net=None,
+            runtime_capm_model=runtime_model,
         )
 
     # -- ingestion ---------------------------------------------------------
@@ -283,55 +290,85 @@ class AlphaPipeline:
         # Ensembling quantitative signal generation if configured
         quant_signals: list[Signal] = []
         if self.settings.enable_ensemble and ticker:
-            try:
-                fusion_sig, _, _ = self.two_tower_research(question, ticker, as_of)
-                quant_signals.append(fusion_sig.to_signal())
-                log_event(logger, logging.INFO, "ensemble_two_tower_signal_generated", ticker=ticker)
-            except Exception as exc:
-                # Fall back to price/benchmark momentum quantitative signal
-                history_bars = self.prices.history(ticker, end=as_of, lookback_days=90)
-                spy_bars = self.prices.history(self.settings.benchmark_ticker, end=as_of, lookback_days=90)
-                if len(history_bars) >= 10 and len(spy_bars) >= 10:
-                    px_start, px_end = history_bars[0][1], history_bars[-1][1]
-                    ret = (px_end - px_start) / px_start
-                    spy_ret = (spy_bars[-1][1] - spy_bars[0][1]) / spy_bars[0][1]
-                    excess_ret = ret - spy_ret
-                    conf = min(1.0, max(0.2, abs(excess_ret) * 3.0))
-                    direction = (
-                        Direction.LONG
-                        if excess_ret > 0.02
-                        else (Direction.SHORT if excess_ret < -0.02 else Direction.NEUTRAL)
-                    )
-                    ev = Evidence(
-                        chunk_id=f"quant_momentum_{ticker}_{as_of.strftime('%Y%m%d')}",
-                        doc_id=f"market_data_{ticker}",
-                        quote=f"Quantitative price momentum: 90d return={ret:+.2%}, benchmark return={spy_ret:+.2%}, excess return={excess_ret:+.2%}.",
-                        as_of=as_of,
-                        source_url=f"market_data://prices/{ticker}",
-                    )
-                    quant_signals.append(
-                        Signal(
-                            signal_id=stable_id(ticker, as_of.isoformat(), "quant_momentum"),
+            # 1. Prefer zero-PyTorch runtime Vasicek/Blume CAPM + Jensen's alpha model (Render-safe!)
+            if self.runtime_capm_model is not None:
+                try:
+                    bench_tkr = self.settings.benchmark_ticker
+                    asset_bars = self.prices.history(ticker, end=as_of, lookback_days=220)
+                    bench_bars = self.prices.history(bench_tkr, end=as_of, lookback_days=220)
+                    if len(asset_bars) >= 25 and len(bench_bars) >= 25:
+                        rag_f = AlphaGenerator(self.llm, self.settings).extract_rag_features(analysis, state)
+                        fusion_sig, _, _ = self.runtime_capm_model.predict(
                             ticker=ticker,
-                            signal_type=SignalType.FUNDAMENTAL_TREND,
-                            direction=direction,
-                            confidence=round(conf, 4),
-                            rationale=f"Quantitative Price/Benchmark Momentum: 90d excess return {excess_ret:+.2%}",
-                            evidence=[ev],
+                            as_of=as_of,
+                            asset_series=asset_bars,
+                            bench_series=bench_bars,
+                            rag_features=rag_f,
+                            benchmark_ticker=bench_tkr,
                             horizon_days=self.settings.default_horizon_days,
-                            generated_at=as_of,
-                            model_version="quant-momentum-v1",
                         )
-                    )
-                    log_event(logger, logging.INFO, "ensemble_momentum_signal_generated", ticker=ticker)
-                else:
-                    log_event(
-                        logger,
-                        logging.INFO,
-                        "ensemble_quant_skipped",
-                        ticker=ticker,
-                        reason=f"Insufficient history or model error: {exc}",
-                    )
+                        quant_signals.append(fusion_sig.to_signal())
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "ensemble_runtime_capm_signal_generated",
+                            ticker=ticker,
+                            model=self.runtime_capm_model.model_version,
+                        )
+                except Exception as exc:
+                    log_event(logger, logging.WARNING, "runtime_capm_predict_failed", ticker=ticker, error=str(exc))
+
+            # 2. Fall back to PyTorch Two-Tower if installed/loaded
+            if not quant_signals:
+                try:
+                    fusion_sig, _, _ = self.two_tower_research(question, ticker, as_of)
+                    quant_signals.append(fusion_sig.to_signal())
+                    log_event(logger, logging.INFO, "ensemble_two_tower_signal_generated", ticker=ticker)
+                except Exception as exc:
+                    # 3. Fall back to price/benchmark momentum quantitative signal
+                    history_bars = self.prices.history(ticker, end=as_of, lookback_days=90)
+                    spy_bars = self.prices.history(self.settings.benchmark_ticker, end=as_of, lookback_days=90)
+                    if len(history_bars) >= 10 and len(spy_bars) >= 10:
+                        px_start, px_end = history_bars[0][1], history_bars[-1][1]
+                        ret = (px_end - px_start) / px_start
+                        spy_ret = (spy_bars[-1][1] - spy_bars[0][1]) / spy_bars[0][1]
+                        excess_ret = ret - spy_ret
+                        conf = min(1.0, max(0.2, abs(excess_ret) * 3.0))
+                        direction = (
+                            Direction.LONG
+                            if excess_ret > 0.02
+                            else (Direction.SHORT if excess_ret < -0.02 else Direction.NEUTRAL)
+                        )
+                        ev = Evidence(
+                            chunk_id=f"quant_momentum_{ticker}_{as_of.strftime('%Y%m%d')}",
+                            doc_id=f"market_data_{ticker}",
+                            quote=f"Quantitative price momentum: 90d return={ret:+.2%}, benchmark return={spy_ret:+.2%}, excess return={excess_ret:+.2%}.",
+                            as_of=as_of,
+                            source_url=f"market_data://prices/{ticker}",
+                        )
+                        quant_signals.append(
+                            Signal(
+                                signal_id=stable_id(ticker, as_of.isoformat(), "quant_momentum"),
+                                ticker=ticker,
+                                signal_type=SignalType.FUNDAMENTAL_TREND,
+                                direction=direction,
+                                confidence=round(conf, 4),
+                                rationale=f"Quantitative Price/Benchmark Momentum: 90d excess return {excess_ret:+.2%}",
+                                evidence=[ev],
+                                horizon_days=self.settings.default_horizon_days,
+                                generated_at=as_of,
+                                model_version="quant-momentum-v1",
+                            )
+                        )
+                        log_event(logger, logging.INFO, "ensemble_momentum_signal_generated", ticker=ticker)
+                    else:
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "ensemble_quant_skipped",
+                            ticker=ticker,
+                            reason=f"Insufficient history or model error: {exc}",
+                        )
 
         self._emit_progress(
             progress_cb,
