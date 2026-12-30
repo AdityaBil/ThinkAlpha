@@ -348,6 +348,7 @@ def main() -> None:
     args = ap.parse_args()
 
     import inspect
+    import math
 
     import torch
     from datasets import Dataset
@@ -408,6 +409,8 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    steps_per_epoch = max(1, math.ceil(len(train_enc) / max(args.batch_size * args.grad_accum, 1)))
+    total_steps = max(1, steps_per_epoch * args.epochs)
     ta_kwargs: dict[str, Any] = {
         "output_dir": str(args.out_dir),
         "num_train_epochs": args.epochs,
@@ -417,7 +420,6 @@ def main() -> None:
         "learning_rate": args.lr,
         "weight_decay": 0.01,
         "lr_scheduler_type": "cosine",
-        "warmup_ratio": 0.06,
         "logging_steps": 10,
         "save_strategy": "epoch",
         "load_best_model_at_end": True,
@@ -428,6 +430,10 @@ def main() -> None:
         "bf16": use_bf16,
         "report_to": "none",
     }
+    if "warmup_ratio" in ta_params:
+        ta_kwargs["warmup_ratio"] = 0.06
+    elif "warmup_steps" in ta_params:
+        ta_kwargs["warmup_steps"] = max(1, int(round(total_steps * 0.06)))
     if "eval_strategy" in ta_params:
         ta_kwargs["eval_strategy"] = "epoch"
     else:
