@@ -78,6 +78,8 @@ def test_runtime_capm_model_loads_and_predicts_zero_torch() -> None:
     assert 0.0 <= sig.confidence <= 1.0
     assert sig.metadata["runtime"] == "numpy_zero_torch"
     assert sig.metadata["has_sec_fundamentals"] is True
+    assert "vasicek_beta_252d" in sig.metadata
+    assert "ols_beta_252d" in sig.metadata
     assert capm.beta == round(est.vasicek_beta, 4)
 
     sig_unseen, _, _ = model.predict(
@@ -163,3 +165,67 @@ def test_extraction_distill_validator() -> None:
     )
     assert len(good) == 1
     assert good[0]["confidence"] == 1.0
+
+    # Generic entity names and self-loops must be filtered out
+    noisy = validate_triplets(
+        [
+            {"source": {"name": "Tesla, Inc.", "label": "Company"}, "relation": "acquired", "target": {"name": "AI hardware company", "label": "Company"}},
+            {"source": {"name": "Apple", "label": "Company"}, "relation": "customer_of", "target": {"name": "a supplier", "label": "Company"}},
+            {"source": {"name": "MSFT", "label": "Company"}, "relation": "mentions", "target": {"name": "msft", "label": "Company"}},
+        ]
+    )
+    assert noisy == []
+
+
+def test_distill_v2_stratified_split_and_fuzzy_eval() -> None:
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root / "scripts"))
+    from build_extraction_dataset import oversample_rare_relations, split_by_ticker
+    from train_qwen_extraction_qlora import (
+        fuzzy_triplet_counts,
+        mask_prompt_labels,
+        normalize_entity,
+        relation_counts,
+    )
+
+    examples = []
+    for i in range(20):
+        tkr = f"T{i:02d}"
+        examples.append({"ticker": tkr, "triplets": []})
+        for j in range(4):
+            rel = "supplier_to" if (i == 0 and j == 0) else "reports_metric"
+            examples.append(
+                {
+                    "ticker": tkr,
+                    "triplets": [
+                        {
+                            "source": {"name": tkr, "label": "Company"},
+                            "relation": rel,
+                            "target": {"name": f"Metric {j}", "label": "Metric"},
+                            "confidence": 0.9,
+                        }
+                    ],
+                }
+            )
+    tr, va, te = split_by_ticker(examples)
+    assert not ({r["ticker"] for r in tr} & {r["ticker"] for r in va})
+    assert not ({r["ticker"] for r in tr} & {r["ticker"] for r in te})
+    assert not ({r["ticker"] for r in va} & {r["ticker"] for r in te})
+    # Global empty rate is 20%; every split stays balanced
+    for part in (tr, va, te):
+        emp = sum(1 for r in part if not r["triplets"]) / len(part)
+        assert 0.1 <= emp <= 0.3
+
+    boosted = oversample_rare_relations(tr, rare_threshold=5, max_multiplier=3)
+    assert len(boosted) >= len(tr)
+
+    assert normalize_entity("Apple, Inc.") == "apple"
+    pred = {("apple inc.", "customer_of", "tsmc ltd")}
+    gold = {("apple", "customer_of", "tsmc")}
+    assert fuzzy_triplet_counts(pred, gold) == (1, 0, 0)
+    assert relation_counts(pred, gold) == (1, 0, 0)
+
+    masked = mask_prompt_labels([10, 20, 30, 40, 50], prompt_len=3)
+    assert masked == [-100, -100, -100, 40, 50]

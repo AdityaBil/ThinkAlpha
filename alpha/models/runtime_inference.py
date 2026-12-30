@@ -158,6 +158,22 @@ class RuntimeCAPMAlphaModel:
             market_exp_annual=market_exp_annual,
             horizon_days=horizon_days,
         )
+        # Higher-R2 diagnostic beta (10y benchmark: 252d Vasicek R2 +0.431 vs 60d +0.387)
+        # Exposed as metadata only so 60d-trained model weights have zero train/serve skew.
+        capm_252 = (
+            estimate_vasicek_beta(
+                asset_rets[-252:],
+                bench_rets[-252:],
+                rf_daily,
+                prior_beta=1.0,
+                prior_var=self.prior_var,
+                beta_clip=(float(self.beta_clip[0]), float(self.beta_clip[1])),
+                market_exp_annual=market_exp_annual,
+                horizon_days=horizon_days,
+            )
+            if asset_rets.size >= 120
+            else capm_est
+        )
         quant_vec, capm_est = extract_quant_features(asset_rets, bench_rets, rf_daily, capm=capm_est)
         rag_vec = extract_rag_scalar_features(rag_features)
         asset_px = np.array([a_map[d] for d in common], dtype=np.float64)
@@ -228,6 +244,8 @@ class RuntimeCAPMAlphaModel:
                 "runtime": "numpy_zero_torch",
                 "capm_expected_return": capm_features.expected_return,
                 "dynamic_beta": capm_est.vasicek_beta,
+                "vasicek_beta_252d": capm_252.vasicek_beta,
+                "ols_beta_252d": capm_252.ols_beta,
                 "ols_beta": capm_est.ols_beta,
                 "blume_beta": capm_est.blume_beta,
                 "beta_se": capm_est.beta_se,

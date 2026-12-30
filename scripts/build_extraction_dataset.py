@@ -35,9 +35,36 @@ from alpha.schemas import DocumentMeta, NodeLabel, RawDocument
 ALLOWED_LABELS = {lbl.value for lbl in NodeLabel}
 ALLOWED_RELATIONS = set(RELATION_VOCAB)
 
+# Reject vague generic teacher targets that add noise rather than entity signal
+_GENERIC_ENTITY_NAMES = {
+    "company", "a company", "the company", "our company", "this company",
+    "ai hardware company", "tech company", "software company", "chipmaker",
+    "competitor", "competitors", "a competitor", "the competitor",
+    "customer", "customers", "a customer", "the customer",
+    "supplier", "suppliers", "a supplier", "the supplier",
+    "partner", "partners", "subsidiary", "subsidiaries", "parent company",
+    "product", "products", "service", "services", "market", "industry",
+    "business", "metric", "event", "management", "board", "executive",
+    "executives", "investors", "shareholders", "analysts", "regulators",
+    "it", "they", "them", "we", "us", "n/a", "none", "unknown", "other",
+}
 
-def validate_triplets(raw: Any) -> list[dict[str, Any]]:
-    """Keep only schema-valid, non-empty triplets with allowed labels and relations."""
+
+def _is_generic_entity(name: str) -> bool:
+    low = " ".join(name.lower().strip(".,;:!?\"'()[]{}").split())
+    if len(low) < 2:
+        return True
+    if low in _GENERIC_ENTITY_NAMES:
+        return True
+    # Catch patterns like "a leading software company", "unnamed supplier", etc.
+    for prefix in ("a ", "an ", "the ", "certain ", "unnamed ", "undisclosed ", "major ", "leading "):
+        if low.startswith(prefix) and low[len(prefix) :] in _GENERIC_ENTITY_NAMES:
+            return True
+    return False
+
+
+def validate_triplets(raw: Any, *, filter_generic: bool = True) -> list[dict[str, Any]]:
+    """Keep only schema-valid, non-empty, non-generic triplets with allowed labels and relations."""
     if not isinstance(raw, list):
         return []
     cleaned: list[dict[str, Any]] = []
@@ -56,9 +83,13 @@ def validate_triplets(raw: Any) -> list[dict[str, Any]]:
         t_label = str(tgt.get("label", "")).strip()
         if not s_name or not t_name:
             continue
+        if filter_generic and (_is_generic_entity(s_name) or _is_generic_entity(t_name)):
+            continue
         if s_label not in ALLOWED_LABELS or t_label not in ALLOWED_LABELS:
             continue
         if rel not in ALLOWED_RELATIONS:
+            continue
+        if s_name.lower() == t_name.lower():
             continue
         key = (s_name.lower(), rel, t_name.lower())
         if key in seen:
@@ -163,45 +194,101 @@ def format_chat_example(rec: dict[str, Any], triplets: list[dict[str, Any]]) -> 
     }
 
 
-def split_by_ticker(examples: list[dict[str, Any]], seed: int = 42) -> tuple[list[dict], list[dict], list[dict]]:
-    """Strict company-disjoint split (80/10/10) so test measures true generalization."""
+def split_by_ticker(examples: list[dict[str, Any]], seed: int = 42, n_trials: int = 64) -> tuple[list[dict], list[dict], list[dict]]:
+    """Strict company-disjoint split (80/10/10) stratified by empty `[]` negative rate."""
     by_tkr: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for ex in examples:
         by_tkr[ex["ticker"]].append(ex)
     tickers = sorted(by_tkr)
-    random.Random(seed).shuffle(tickers)
     n = len(tickers)
+    if n < 3:
+        return list(examples), [], []
     n_test = max(1, int(round(n * 0.10)))
     n_val = max(1, int(round(n * 0.10)))
-    test_tkrs = set(tickers[:n_test])
-    val_tkrs = set(tickers[n_test : n_test + n_val])
-    train, val, test = [], [], []
-    for tkr, rows in by_tkr.items():
-        if tkr in test_tkrs:
-            test.extend(rows)
-        elif tkr in val_tkrs:
-            val.extend(rows)
-        else:
-            train.extend(rows)
-    return train, val, test
+    global_empty = sum(1 for ex in examples if not ex.get("triplets")) / max(len(examples), 1)
+    total_rows = max(len(examples), 1)
+
+    best_score = float("inf")
+    best_split: tuple[list[dict], list[dict], list[dict]] = ([], [], [])
+    for offset in range(n_trials):
+        cand = list(tickers)
+        random.Random(seed + offset).shuffle(cand)
+        test_tkrs = set(cand[:n_test])
+        val_tkrs = set(cand[n_test : n_test + n_val])
+        tr, va, te = [], [], []
+        for tkr, rows in by_tkr.items():
+            if tkr in test_tkrs:
+                te.extend(rows)
+            elif tkr in val_tkrs:
+                va.extend(rows)
+            else:
+                tr.extend(rows)
+        if not tr or not va or not te:
+            continue
+        tr_e = sum(1 for x in tr if not x.get("triplets")) / len(tr)
+        va_e = sum(1 for x in va if not x.get("triplets")) / len(va)
+        te_e = sum(1 for x in te if not x.get("triplets")) / len(te)
+        # Penalize empty-rate skew & split-size drift from 80/10/10
+        size_err = abs(len(va) / total_rows - 0.10) + abs(len(te) / total_rows - 0.10)
+        empty_err = abs(tr_e - global_empty) + abs(va_e - global_empty) + abs(te_e - global_empty)
+        score = empty_err * 3.0 + size_err
+        if score < best_score:
+            best_score = score
+            best_split = (tr, va, te)
+    return best_split
+
+
+def oversample_rare_relations(
+    train_rows: list[dict[str, Any]],
+    *,
+    rare_threshold: int = 25,
+    max_multiplier: int = 3,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Lightly duplicate training rows carrying under-represented relations (train split only!)."""
+    from collections import Counter
+
+    rel_counts: Counter[str] = Counter(t["relation"] for r in train_rows for t in r.get("triplets", []))
+    rare_rels = {rel for rel, cnt in rel_counts.items() if 0 < cnt < rare_threshold}
+    if not rare_rels:
+        return train_rows
+    rng = random.Random(seed)
+    extras: list[dict[str, Any]] = []
+    for row in train_rows:
+        row_rels = {t["relation"] for t in row.get("triplets", [])}
+        if row_rels & rare_rels:
+            for _ in range(max_multiplier - 1):
+                extras.append(row)
+    out = list(train_rows) + extras
+    rng.shuffle(out)
+    return out
+
+
+def summarize_split(name: str, rows: list[dict[str, Any]]) -> str:
+    from collections import Counter
+
+    n = len(rows)
+    tickers = len({r["ticker"] for r in rows})
+    empty = sum(1 for r in rows if not r.get("triplets"))
+    rels = Counter(t["relation"] for r in rows for t in r.get("triplets", []))
+    top = ", ".join(f"{k}:{v}" for k, v in rels.most_common(5))
+    return f"  {name:5s}: rows={n:4d} | tickers={tickers:3d} | empty={empty:3d} ({100*empty/max(n,1):4.1f}%) | top=[{top}]"
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate Qwen QLoRA KG-extraction dataset via teacher LLM.")
     ap.add_argument("--raw-docs", type=Path, default=ROOT / "data" / "raw_docs")
     ap.add_argument("--out", type=Path, default=ROOT / "data" / "extraction_distill")
-    ap.add_argument("--limit", type=int, default=1200, help="Max total teacher-labeled examples")
-    ap.add_argument("--max-per-ticker", type=int, default=16)
+    ap.add_argument("--limit", type=int, default=2000, help="Max total teacher-labeled examples")
+    ap.add_argument("--max-per-ticker", type=int, default=48)
     ap.add_argument("--sleep", type=float, default=0.35, help="Throttle delay between teacher calls (s)")
+    ap.add_argument("--teacher-model", type=str, default=None, help="Optional override for ALPHA_LLM_MODEL")
+    ap.add_argument("--oversample-rare", action="store_true", help="Oversample rare relations in train split only")
+    ap.add_argument("--rebalance-only", action="store_true", help="Clean, filter generic targets, and re-split existing labeled_cache.jsonl without calling API")
     ap.add_argument("--dry-run", action="store_true", help="Only collect candidate chunks without calling API")
     args = ap.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
-    candidates = load_candidate_chunks(args.raw_docs, max_per_ticker=args.max_per_ticker)[: args.limit]
-    print(f"Prepared {len(candidates)} candidate chunks across {len({c['ticker'] for c in candidates})} tickers.")
-    if args.dry_run:
-        return
-
     cache_path = args.out / "labeled_cache.jsonl"
     done_ids: set[str] = set()
     labeled: list[dict[str, Any]] = []
@@ -212,37 +299,57 @@ def main() -> None:
                 if not line:
                     continue
                 rec = json.loads(line)
+                cleaned = validate_triplets(rec.get("triplets", []), filter_generic=True)
+                rec["triplets"] = cleaned
+                rec["messages"][2]["content"] = json.dumps(cleaned, ensure_ascii=False)
                 done_ids.add(rec["chunk_id"])
                 labeled.append(rec)
-        print(f"Resuming from cache: {len(labeled)} already labeled.")
+        print(f"Loaded cache: {len(labeled)} examples (generic targets filtered).")
 
-    llm = get_llm(get_settings())
-    with cache_path.open("a", encoding="utf-8") as out_fh:
-        for idx, rec in enumerate(candidates, 1):
-            if rec["chunk_id"] in done_ids:
-                continue
-            prompt = PROMPT.format(
-                relations=", ".join(RELATION_VOCAB),
-                company=rec["company"],
-                text=rec["text"],
-            )
-            try:
-                raw = llm.complete(prompt, system=SYSTEM, max_tokens=1024).json(default=[])
-                triplets = validate_triplets(raw)
-                ex = format_chat_example(rec, triplets)
-                out_fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
-                out_fh.flush()
-                labeled.append(ex)
-                done_ids.add(rec["chunk_id"])
-                if idx % 25 == 0 or idx == len(candidates):
-                    non_empty = sum(1 for x in labeled if x["triplets"])
-                    print(f"  [{idx}/{len(candidates)}] labeled={len(labeled)} (with triplets: {non_empty})")
-            except Exception as exc:
-                print(f"  [WARN] chunk {rec['chunk_id']} failed: {exc}")
-            if args.sleep > 0:
-                time.sleep(args.sleep)
+    if not args.rebalance_only:
+        candidates = load_candidate_chunks(args.raw_docs, max_per_ticker=args.max_per_ticker)[: args.limit]
+        print(f"Prepared {len(candidates)} candidate chunks across {len({c['ticker'] for c in candidates})} tickers.")
+        if args.dry_run:
+            return
+
+        settings = get_settings()
+        if args.teacher_model:
+            settings = settings.model_copy(update={"llm_model": args.teacher_model})
+        llm = get_llm(settings)
+        with cache_path.open("a", encoding="utf-8") as out_fh:
+            for idx, rec in enumerate(candidates, 1):
+                if rec["chunk_id"] in done_ids:
+                    continue
+                prompt = PROMPT.format(
+                    relations=", ".join(RELATION_VOCAB),
+                    company=rec["company"],
+                    text=rec["text"],
+                )
+                try:
+                    raw = llm.complete(prompt, system=SYSTEM, max_tokens=1024).json(default=[])
+                    triplets = validate_triplets(raw, filter_generic=True)
+                    ex = format_chat_example(rec, triplets)
+                    out_fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
+                    out_fh.flush()
+                    labeled.append(ex)
+                    done_ids.add(rec["chunk_id"])
+                    if idx % 25 == 0 or idx == len(candidates):
+                        non_empty = sum(1 for x in labeled if x["triplets"])
+                        print(f"  [{idx}/{len(candidates)}] labeled={len(labeled)} (with triplets: {non_empty})")
+                except Exception as exc:
+                    print(f"  [WARN] chunk {rec['chunk_id']} failed: {exc}")
+                if args.sleep > 0:
+                    time.sleep(args.sleep)
 
     train, val, test = split_by_ticker(labeled)
+    print("Stratified ticker-disjoint splits:")
+    print(summarize_split("train", train))
+    print(summarize_split("val", val))
+    print(summarize_split("test", test))
+    if args.oversample_rare:
+        train = oversample_rare_relations(train)
+        print(summarize_split("train+", train))
+
     for name, rows in [("train", train), ("val", val), ("test", test)]:
         p = args.out / f"{name}.jsonl"
         with p.open("w", encoding="utf-8") as fh:
